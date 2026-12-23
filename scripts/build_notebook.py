@@ -16,15 +16,27 @@ COLAB_BADGE_URL = "https://colab.research.google.com/github/yersultan2000/voice-
 
 
 def build_embedded_bundle_b64() -> str:
-    """Упаковывает пакет `voice_studio/` в компактный tar.gz (base64), чтобы Colab работал даже с приватным репо."""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    """Детерминированно упаковывает пакет `voice_studio/` в tar.gz (base64) без зависимости от mtime/uid/gid."""
+    import gzip
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
         for file_path in sorted(PACKAGE_DIR.rglob("*.py")):
             if "__pycache__" in file_path.parts:
                 continue
-            rel = file_path.relative_to(REPO_ROOT)
-            tf.add(file_path, arcname=str(rel))
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+            rel = file_path.relative_to(REPO_ROOT).as_posix()
+            raw = file_path.read_bytes()
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(raw)
+            info.mtime = 0
+            info.mode = 0o644
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            tf.addfile(info, io.BytesIO(raw))
+    gz_bytes = gzip.compress(tar_buf.getvalue(), compresslevel=9, mtime=0)
+    return base64.b64encode(gz_bytes).decode("ascii")
 
 
 def _to_source_lines(code: str) -> list[str]:
