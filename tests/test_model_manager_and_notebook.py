@@ -82,7 +82,7 @@ def test_subprocess_worker_lifecycle(tmp_path: Path) -> None:
 
 
 def test_single_model_in_vram_eviction(tmp_path: Path) -> None:
-    from tests.test_storage_and_voices import DummyTTSAdapter
+    from voice_studio.verification import _SyntheticTestAdapter
 
     cfg = StudioConfig(
         root_dir=tmp_path / "root",
@@ -92,8 +92,8 @@ def test_single_model_in_vram_eviction(tmp_path: Path) -> None:
     )
     cfg.ensure_directories()
     mgr = ModelManager(cfg)
-    a1 = DummyTTSAdapter("m1", "Model 1")
-    a2 = DummyTTSAdapter("m2", "Model 2")
+    a1 = _SyntheticTestAdapter("m1", "Model 1")
+    a2 = _SyntheticTestAdapter("m2", "Model 2")
     mgr.register(a1)
     mgr.register(a2)
 

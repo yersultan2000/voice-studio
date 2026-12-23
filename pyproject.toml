@@ -27,5 +27,6 @@ dev = [
 include = ["voice_studio*"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-q"
