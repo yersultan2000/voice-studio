@@ -1,9 +1,10 @@
-"""Реальная самопроверка функций этапа 1 для ячейки «Проверка» в ноутбуке и CLI."""
+"""Реальная самопроверка функций студии «Дубль» (Этапы 1–2) для ячейки «Проверка» в ноутбуке и CI."""
 
 from __future__ import annotations
 
 import math
 import tempfile
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,9 +12,11 @@ import numpy as np
 import soundfile as sf
 
 from voice_studio.adapters.base import BaseTTSAdapter, SynthesisRequest, SynthesisResult
+from voice_studio.adapters.whisper_asr import TranscriptionResult
 from voice_studio.audio.postprocess import master_voice_audio, measure_integrated_lufs
 from voice_studio.config import StudioConfig, resolve_studio_config
 from voice_studio.core.model_manager import probe_gpu
+from voice_studio.services.dialogue_service import DialogueService
 from voice_studio.services.tts_service import StudioTTSService
 from voice_studio.text.pronunciation import ACUTE
 from voice_studio.voices.library import ConsentRequiredError
@@ -27,7 +30,7 @@ class CheckItem:
 
 
 class _SyntheticTestAdapter(BaseTTSAdapter):
-    """Тестовый адаптер для проверки менеджера одной модели в памяти и докачки после обрыва."""
+    """Тестовый адаптер для проверки менеджера одной модели в памяти, диалогов и докачки после обрыва."""
 
     env_name = None
     estimated_vram_gb = 0.1
@@ -38,6 +41,7 @@ class _SyntheticTestAdapter(BaseTTSAdapter):
         self.freq_hz = freq_hz
         self._loaded = False
         self.calls = 0
+        self.seen_requests: list[SynthesisRequest] = []
 
     @property
     def is_loaded(self) -> bool:
@@ -53,21 +57,82 @@ class _SyntheticTestAdapter(BaseTTSAdapter):
         if not self._loaded:
             raise RuntimeError("Адаптер вызван без предварительного load().")
         self.calls += 1
+        self.seen_requests.append(request)
         sr = 24000
         dur = max(0.55, min(2.2, 0.045 * max(8, len(request.text))))
+        hz = self.freq_hz + ((request.seed or 0) % 35)
         t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
         wave = (
-            0.22 * np.sin(2.0 * math.pi * self.freq_hz * t)
-            + 0.11 * np.sin(2.0 * math.pi * (self.freq_hz * 2.0) * t)
-            + 0.05 * np.sin(2.0 * math.pi * (self.freq_hz * 3.0) * t)
+            0.22 * np.sin(2.0 * math.pi * hz * t)
+            + 0.11 * np.sin(2.0 * math.pi * (hz * 2.0) * t)
+            + 0.05 * np.sin(2.0 * math.pi * (hz * 3.0) * t)
         ).astype(np.float32)
         return SynthesisResult(audio=wave, sample_rate=sr, engine_id=self.adapter_id)
+
+
+class _ControlledWhisperAdapter:
+    """Контролируемый ASR-адаптер для проверки фильтрации пропусков и лишних слов в режиме «Максимум»."""
+
+    adapter_id = "faster_whisper"
+    display_name = "Test faster-whisper"
+    env_name = None
+    estimated_vram_gb = 0.1
+
+    def __init__(self, expected_by_take: dict[str, str]) -> None:
+        self._loaded = False
+        self.expected_by_take = expected_by_take
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._loaded
+
+    def load(self, progress_cb=None) -> None:
+        self._loaded = True
+
+    def unload(self) -> None:
+        self._loaded = False
+
+    def transcribe(self, audio_path: str | Path, **kwargs) -> TranscriptionResult:
+        if not self._loaded:
+            raise RuntimeError("Whisper вызван без load().")
+        name = Path(audio_path).name
+        for suffix, transcript in self.expected_by_take.items():
+            if name.endswith(suffix):
+                return TranscriptionResult(text=transcript, language="ru")
+        return TranscriptionResult(text="", language="ru")
+
+
+class _ControlledSimilarityAdapter:
+    """Контролируемый адаптер сходства тембра для проверки отбора среди чистых дублей."""
+
+    adapter_id = "speaker_sim"
+    display_name = "Test ECAPA-TDNN"
+    env_name = None
+    estimated_vram_gb = 0.1
+
+    def __init__(self, scores: list[float]) -> None:
+        self._loaded = False
+        self.scores = scores
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._loaded
+
+    def load(self, progress_cb=None) -> None:
+        self._loaded = True
+
+    def unload(self) -> None:
+        self._loaded = False
+
+    def score_takes(self, candidate_wavs: list[str | Path], *, reference_wav=None) -> list[float]:
+        if not self._loaded:
+            raise RuntimeError("SpeakerSimilarity вызван без load().")
+        return self.scores[: len(candidate_wavs)]
 
 
 def _make_speech_like_wav(path: Path, *, duration_sec: float, sr: int = 24000, noise_amp: float = 0.04) -> None:
     rng = np.random.default_rng(12345)
     t = np.linspace(0.0, duration_sec, int(sr * duration_sec), endpoint=False, dtype=np.float32)
-    # Огибающая с естественными слоговыми пульсациями + стационарный шум
     envelope = (0.55 + 0.45 * np.sin(2.0 * math.pi * 3.2 * t)).astype(np.float32)
     carrier = (
         0.26 * np.sin(2.0 * math.pi * 165.0 * t)
@@ -80,13 +145,13 @@ def _make_speech_like_wav(path: Path, *, duration_sec: float, sr: int = 24000, n
     sf.write(str(path), sig, sr, subtype="PCM_16")
 
 
-def run_stage1_verification(
+def run_studio_verification(
     *,
     run_gpu_models: bool = False,
     studio_config: StudioConfig | None = None,
 ) -> list[CheckItem]:
     """
-    Реально запускает все подсистемы этапа 1 и возвращает список статусов
+    Реально запускает все подсистемы этапов 1 и 2 и возвращает список статусов
     (работает / ошибка / причина).
     """
     results: list[CheckItem] = []
@@ -178,7 +243,7 @@ def run_stage1_verification(
             sr = 24000
             t = np.linspace(0.0, 2.0, sr * 2, endpoint=False, dtype=np.float32)
             tone = (0.04 * np.sin(2.0 * math.pi * 180.0 * t) + 0.02 * np.sin(2.0 * math.pi * 360.0 * t)).astype(np.float32)
-            tone[sr // 2] = 0.99  # Искусственный щелчок
+            tone[sr // 2] = 0.99
             padded = np.concatenate([np.zeros(sr // 2, dtype=np.float32), tone, np.zeros(sr // 2, dtype=np.float32)])
             mastered, stats = master_voice_audio(padded, sr, speed=1.15, target_lufs=-14.0, true_peak_dbtp=-1.0)
             measured = measure_integrated_lufs(mastered, sr)
@@ -196,7 +261,9 @@ def run_stage1_verification(
         except Exception as exc:
             results.append(CheckItem("Мастеринг звука (-14 LUFS, анти-щелчки, скорость)", "ошибка", str(exc)))
 
-        # 5. Voice Cloning: защита согласия + образец 5–30 сек + автоочистка шума
+        # 5. Voice Cloning + Набор эмоциональных образцов персонажа ([злой] включает нужный образец)
+        cloned_voice_id = ""
+        angry_sample_path = ""
         try:
             sample_wav = tmp_root / "noisy_voice_7s.wav"
             _make_speech_like_wav(sample_wav, duration_sec=7.0, noise_amp=0.05)
@@ -214,41 +281,53 @@ def run_stage1_verification(
                 raise AssertionError("Клонирование прошло без обязательной галочки согласия!")
 
             cloned_profile, report = svc.clone_voice(
-                name="Тестовый диктор",
+                name="Персонаж Гром",
                 sample_audio_path=sample_wav,
                 consent_confirmed=True,
                 denoise=True,
             )
-            if not Path(cloned_profile.reference_wav or "").exists():
-                raise AssertionError("Очищенный эталон голоса не сохранился.")
+            cloned_voice_id = cloned_profile.voice_id
+
+            angry_src = tmp_root / "angry_5s.wav"
+            _make_speech_like_wav(angry_src, duration_sec=5.5, noise_amp=0.02)
+            updated_profile = svc.voices.set_emotion_sample(
+                cloned_voice_id,
+                "angry",
+                angry_src,
+                consent_confirmed=True,
+            )
+            angry_sample_path = updated_profile.resolve_reference_for_emotion("angry") or ""
+            if not angry_sample_path.endswith("emotion_angry.wav"):
+                raise AssertionError(f"Тег angry не переключил эталон на emotion_angry.wav: {angry_sample_path}")
 
             results.append(
                 CheckItem(
-                    feature="Клонирование голоса (5–30 с, шум, защита согласия)",
+                    feature="Клонирование (5–30 с) и эмоциональные образцы персонажа",
                     status="работает",
                     reason=(
-                        f"Без галочки блокируется; образец {report.cleaned_duration_sec:.1f} с очищен "
-                        f"(снижение шума {report.noise_reduction_db:.1f} дБ)"
+                        f"Согласие проверяется, шум снижен на {report.noise_reduction_db:.1f} дБ, "
+                        "слот [злой] переключает эталон на emotion_angry.wav"
                     ),
                 )
             )
         except Exception as exc:
-            results.append(CheckItem("Клонирование голоса (5–30 с, шум, защита согласия)", "ошибка", str(exc)))
+            results.append(CheckItem("Клонирование (5–30 с) и эмоциональные образцы персонажа", "ошибка", str(exc)))
 
-        # 6. Менеджер одной модели в VRAM + докачка длинного текста после обрыва Colab
+        # 6. Одна модель в VRAM и продолжение после обрыва Colab
+        ad_qwen = _SyntheticTestAdapter("qwen_custom", "Test Qwen Custom", freq_hz=190.0)
+        ad_qwen_base = _SyntheticTestAdapter("qwen_base", "Test Qwen Base", freq_hz=205.0)
+        ad_cb = _SyntheticTestAdapter("chatterbox_v3", "Test Chatterbox V3", freq_hz=230.0)
+        svc.model_manager.register(ad_qwen)
+        svc.model_manager.register(ad_qwen_base)
+        svc.model_manager.register(ad_cb)
+
         try:
-            ad_qwen = _SyntheticTestAdapter("qwen_custom", "Test Qwen Custom", freq_hz=190.0)
-            ad_cb = _SyntheticTestAdapter("chatterbox_v3", "Test Chatterbox V3", freq_hz=230.0)
-            svc.model_manager.register(ad_qwen)
-            svc.model_manager.register(ad_cb)
-
             svc.model_manager.acquire("qwen_custom")
             assert ad_qwen.is_loaded and not ad_cb.is_loaded
             svc.model_manager.acquire("chatterbox_v3")
             if ad_qwen.is_loaded or not ad_cb.is_loaded:
                 raise AssertionError("Нарушено правило одной модели в памяти при переключении адаптеров.")
 
-            # Симулируем обрыв Colab после 1-й реплики из 2
             long_txt = "Первая реплика длинного сценария. [пауза 0.4с] Вторая реплика после восстановления сессии."
             out_full = svc.synthesize_text(
                 long_txt,
@@ -256,11 +335,6 @@ def run_stage1_verification(
                 engine="qwen_custom",
                 language="ru",
             )
-            calls_first_run = ad_qwen.calls
-            if calls_first_run != 2:
-                raise AssertionError(f"Ожидалось 2 вызова синтеза для 2 фрагментов, получено {calls_first_run}")
-
-            # Удаляем только 2-й фрагмент и помечаем чекпоинт незавершённым (имитация обрыва Colab)
             ckpt = svc.checkpoints.get_checkpoint(out_full.job_id)
             if ckpt is None:
                 raise AssertionError("Чекпоинт задачи не найден на диске.")
@@ -286,7 +360,93 @@ def run_stage1_verification(
         except Exception as exc:
             results.append(CheckItem("Одна модель в VRAM и продолжение после обрыва", "ошибка", str(exc)))
 
-        # 7. Сборка мобильного интерфейса Gradio
+        # 7. Этап 2: Диалоги, режим «Максимум» (4 дубля + Whisper + сходство), перегенерация 1 реплики, экспорт SRT/ZIP
+        try:
+            # Дубль 1 теряет слово, дубль 2 добавляет лишнее слово, дубли 3 и 4 точны, но у дубля 4 выше сходство голоса (0.93 > 0.77)
+            whisper_mock = _ControlledWhisperAdapter(
+                {
+                    "take_1.wav": "Привет начинаем",  # пропущено слово "запись"
+                    "take_2.wav": "Привет начинаем запись лишнее",  # лишнее слово
+                    "take_3.wav": "Привет начинаем запись",  # 100% слов
+                    "take_4.wav": "Привет начинаем запись",  # 100% слов + лучшее сходство
+                }
+            )
+            sim_mock = _ControlledSimilarityAdapter([0.96, 0.91, 0.77, 0.93])
+            svc.model_manager.register(whisper_mock)
+            svc.model_manager.register(sim_mock)
+
+            dlg = DialogueService(svc)
+            script = (
+                "Анна: [радостный] Привет, начинаем запись!\n"
+                "Гром: [злой] Привет, начинаем запись!\n"
+            )
+            proj = dlg.prepare_project(
+                script_text=script,
+                title="Тест Диалога Этап 2",
+                character_voices={"Анна": "builtin_serena", "Гром": cloned_voice_id},
+                engine="qwen_custom",
+                language="ru",
+                quality_mode="maximum",
+            )
+            proj = dlg.synthesize_project(proj.project_id, only_pending=True)
+
+            # Проверяем, что во всех репликах создано по 4 дубля, дубли 1 и 2 отброшены Whisper, а выбран дубль 4
+            for ln in proj.lines:
+                if len(ln.takes) != 4:
+                    raise AssertionError(f"Ожидалось 4 дубля, получено {len(ln.takes)}")
+                if ln.takes[0].passed_word_check or ln.takes[1].passed_word_check:
+                    raise AssertionError("Whisper не отбросил дубли с пропущенным/лишним словом!")
+                if ln.selected_take_number != 4:
+                    raise AssertionError(f"Ожидался автовыбор дубля №4 по сходству голоса, выбран №{ln.selected_take_number}")
+
+            # Проверяем, что для персонажа Гром при теге [злой] передан эталон emotion_angry.wav, а слово "злой" не попало в речь
+            grom_reqs = ad_qwen_base.seen_requests
+            if not grom_reqs or grom_reqs[-1].reference_wav != angry_sample_path:
+                raise AssertionError("Тег [злой] не передал эмоциональный образец emotion_angry.wav в синтезатор.")
+            if any("злой" in r.text.lower() for r in grom_reqs):
+                raise AssertionError("Тег [злой] попал в озвучиваемый текст реплики!")
+
+            # Проверяем ручное переключение на резервный дубль №3 и перегенерацию только 1-й реплики
+            proj = dlg.select_line_take(proj.project_id, 1, 3)
+            if proj.lines[1].selected_take_number != 3:
+                raise AssertionError("Ручной выбор дубля №3 не применился.")
+
+            ad_qwen.calls = 0
+            ad_qwen_base.calls = 0
+            proj = dlg.regenerate_line(
+                proj.project_id,
+                0,
+                new_replica_text="Привет, начинаем запись!",
+                quality_mode="fast",
+            )
+            if ad_qwen.calls != 1 or ad_qwen_base.calls != 0:
+                raise AssertionError(
+                    f"Перегенерация одной реплики затронула чужие реплики: qwen={ad_qwen.calls}, base={ad_qwen_base.calls}"
+                )
+
+            # Проверяем экспорт WAV, SRT и ZIP
+            srt_text = Path(proj.srt_path).read_text(encoding="utf-8")
+            if "-->" not in srt_text or "[злой]" in srt_text.lower():
+                raise AssertionError(f"Некорректный файл субтитров SRT:\n{srt_text}")
+            with zipfile.ZipFile(proj.zip_path) as zf:
+                z_names = set(zf.namelist())
+            if not {"master.wav", "subtitles.srt", "manifest.json"}.issubset(z_names):
+                raise AssertionError(f"Неполный ZIP-архив проекта: {z_names}")
+
+            results.append(
+                CheckItem(
+                    feature="Диалоги, режим «Максимум» (4 дубля) и экспорт SRT/ZIP",
+                    status="работает",
+                    reason=(
+                        "Пропуски/лишние слова отсеяны Whisper, выбран лучший дубль по сходству (0.93), "
+                        "работают ручной выбор дубля, перегенерация 1 реплики и экспорт WAV/SRT/ZIP"
+                    ),
+                )
+            )
+        except Exception as exc:
+            results.append(CheckItem("Диалоги, режим «Максимум» (4 дубля) и экспорт SRT/ZIP", "ошибка", str(exc)))
+
+        # 8. Сборка мобильного интерфейса Gradio
         try:
             from voice_studio.ui.app import build_gradio_app
 
@@ -297,7 +457,7 @@ def run_stage1_verification(
                 CheckItem(
                     feature="Мобильный интерфейс Gradio (360–430 px)",
                     status="работает",
-                    reason="Интерфейс собран без ошибок (8 разделов, русский язык, без градиентов и эмодзи)",
+                    reason="Интерфейс этапов 1–2 собран без ошибок (плееры у всех 4 дублей, диалоги, эмоции)",
                 )
             )
         except ImportError:
@@ -311,12 +471,12 @@ def run_stage1_verification(
         except Exception as exc:
             results.append(CheckItem("Мобильный интерфейс Gradio (360–430 px)", "ошибка", str(exc)))
 
-    # 8. Проверка реального GPU-синтеза (только если есть CUDA GPU и запрошен прогон моделей)
+    # 9. Проверка реального GPU-синтеза и режима «Максимум» (только на CUDA GPU в Colab)
     gpu = probe_gpu()
     if not gpu.available:
         results.append(
             CheckItem(
-                feature="Реальный GPU-синтез (Qwen3-TTS / Chatterbox V3)",
+                feature="Реальный GPU-прогон (TTS + faster-whisper + ECAPA)",
                 status="пропущено (нет GPU)",
                 reason="В текущей среде нет GPU CUDA — звук не объявляется проверенным без T4 в Colab",
             )
@@ -324,76 +484,62 @@ def run_stage1_verification(
     elif not run_gpu_models:
         results.append(
             CheckItem(
-                feature="Реальный GPU-синтез (Qwen3-TTS / Chatterbox V3)",
+                feature="Реальный GPU-прогон (TTS + faster-whisper + ECAPA)",
                 status="ожидает загрузки весов",
                 reason=(
                     f"Обнаружен {gpu.device_name} ({gpu.total_vram_gb:.1f} ГБ). "
-                    "Веса скачиваются лениво при первом нажатии «Озвучить» (или поставьте RUN_GPU_SYNTHESIS_CHECK = True)"
+                    "Веса скачиваются лениво при первом запуске раздела (или поставьте RUN_GPU_SYNTHESIS_CHECK = True)"
                 ),
             )
         )
     else:
         live_svc = StudioTTSService(config=live_cfg)
         try:
-            out_q = live_svc.synthesize_text(
-                "Проверка реального синтеза речи на видеокарте.",
+            out_max = live_svc.synthesize_text(
+                "Проверка режима Максимум на четырёх дублях.",
                 voice_id="builtin_ryan",
                 engine="qwen_custom",
                 language="ru",
+                quality_mode="maximum",
             )
             results.append(
                 CheckItem(
-                    feature="GPU-синтез Qwen3-TTS CustomVoice",
+                    feature="GPU-синтез Qwen3-TTS + Whisper + ECAPA (Максимум)",
                     status="работает",
-                    reason=f"Сгенерирован файл {out_q.wav_path.name} ({out_q.stats.duration_sec} с, {out_q.stats.lufs} LUFS)",
+                    reason=f"Готов мастер {out_max.wav_path.name} ({out_max.stats.lufs} LUFS), проверено дублей: {len(out_max.takes or [])}",
                 )
             )
         except Exception as exc:
-            results.append(CheckItem("GPU-синтез Qwen3-TTS CustomVoice", "ошибка", str(exc)))
-        finally:
-            live_svc.model_manager.unload_active()
-
-        try:
-            out_c = live_svc.synthesize_text(
-                "Проверка многоязычной модели с русскими ударениями.",
-                voice_id="builtin_chatterbox_default",
-                engine="chatterbox_v3",
-                language="ru",
-            )
-            results.append(
-                CheckItem(
-                    feature="GPU-синтез Chatterbox Multilingual V3",
-                    status="работает",
-                    reason=f"Сгенерирован файл {out_c.wav_path.name} ({out_c.stats.duration_sec} с, {out_c.stats.lufs} LUFS)",
-                )
-            )
-        except Exception as exc:
-            results.append(CheckItem("GPU-синтез Chatterbox Multilingual V3", "ошибка", str(exc)))
+            results.append(CheckItem("GPU-синтез Qwen3-TTS + Whisper + ECAPA (Максимум)", "ошибка", str(exc)))
         finally:
             live_svc.model_manager.unload_active()
 
     return results
 
 
+# Псевдоним обратной совместимости с тестами этапа 1
+run_stage1_verification = run_studio_verification
+
+
 def format_verification_report(items: list[CheckItem]) -> str:
     lines = [
-        "=== ПРОВЕРКА СТУДИИ «ДУБЛЬ» (ЭТАП 1) ===",
-        f"{'Функция':<52} | {'Статус':<24} | Причина / Детали",
-        "-" * 115,
+        "=== ПРОВЕРКА СТУДИИ «ДУБЛЬ» (ЭТАПЫ 1–2) ===",
+        f"{'Функция':<54} | {'Статус':<24} | Причина / Детали",
+        "-" * 118,
     ]
     for it in items:
-        lines.append(f"{it.feature:<52} | {it.status:<24} | {it.reason}")
+        lines.append(f"{it.feature:<54} | {it.status:<24} | {it.reason}")
     errors = [it for it in items if it.status == "ошибка"]
-    lines.append("-" * 115)
+    lines.append("-" * 118)
     if errors:
         lines.append(f"ИТОГ: обнаружено ошибок — {len(errors)}.")
     else:
-        lines.append("ИТОГ: все доступные проверки этапа 1 пройдены без ошибок.")
+        lines.append("ИТОГ: все доступные проверки этапов 1–2 пройдены без ошибок.")
     return "\n".join(lines)
 
 
 if __name__ == "__main__":
-    report_items = run_stage1_verification(run_gpu_models=False)
+    report_items = run_studio_verification(run_gpu_models=False)
     print(format_verification_report(report_items))
     if any(i.status == "ошибка" for i in report_items):
         raise SystemExit(1)

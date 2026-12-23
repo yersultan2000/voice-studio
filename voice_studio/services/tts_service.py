@@ -18,6 +18,8 @@ from voice_studio.adapters.qwen_tts import (
     Qwen3TTSCustomVoiceAdapter,
     Qwen3TTSVoiceDesignAdapter,
 )
+from voice_studio.adapters.speaker_sim import SpeakerSimilarityAdapter
+from voice_studio.adapters.whisper_asr import FasterWhisperAdapter
 from voice_studio.audio.denoise import CloneSampleReport
 from voice_studio.audio.postprocess import (
     AudioStats,
@@ -35,10 +37,15 @@ from voice_studio.core.storage import (
     PreferencesStore,
     SynthesisCheckpoint,
 )
+from voice_studio.quality.take_selector import (
+    TakeCandidate,
+    evaluate_transcript_accuracy,
+    select_best_take,
+)
 from voice_studio.text.chunker import TextChunk, split_text_to_chunks
 from voice_studio.text.normalizer import PreparedText, TextNormalizer
 from voice_studio.text.pronunciation import PronunciationDictionary
-from voice_studio.voices.library import VoiceLibrary, VoiceProfile
+from voice_studio.voices.library import VoiceLibrary, VoiceProfile, resolve_emotion_prosody
 
 DEFAULT_DESIGN_PREVIEW_RU = (
     "Здравствуйте! Это пробная запись нового голоса в студии Дубль. "
@@ -48,6 +55,8 @@ DEFAULT_DESIGN_PREVIEW_EN = (
     "Hello! This is a voice design audition in Dubl Studio. "
     "Checking clarity, pacing, warmth, and natural vocal presence."
 )
+
+_MAX_STABILITY_STEPS = (0.72, 0.62, 0.52, 0.66)
 
 
 @dataclass
@@ -62,6 +71,7 @@ class TTSJobOutput:
     engine_used: str
     voice_used: VoiceProfile
     history_entry: HistoryEntry
+    takes: list[TakeCandidate] | None = None
 
 
 class StudioTTSService:
@@ -89,11 +99,13 @@ class StudioTTSService:
 
     def _register_default_adapters(self) -> None:
         existing = set(self.model_manager.list_registered())
-        defaults: tuple[BaseTTSAdapter, ...] = (
+        defaults: tuple[Any, ...] = (
             Qwen3TTSCustomVoiceAdapter(self.env_manager, self.config.cache_dir),
             Qwen3TTSBaseCloneAdapter(self.env_manager, self.config.cache_dir),
             Qwen3TTSVoiceDesignAdapter(self.env_manager, self.config.cache_dir),
             ChatterboxMultilingualV3Adapter(self.env_manager, self.config.cache_dir),
+            FasterWhisperAdapter(self.env_manager, self.config.cache_dir),
+            SpeakerSimilarityAdapter(self.env_manager, self.config.cache_dir),
         )
         for adapter in defaults:
             if adapter.adapter_id not in existing:
@@ -156,6 +168,7 @@ class StudioTTSService:
         voice_id: str,
         engine: str = "qwen_custom",
         language: str = "auto",
+        quality_mode: str = "fast",
         speed: float = 1.0,
         sentence_pause_ms: int = 280,
         stability: float = 0.65,
@@ -170,7 +183,8 @@ class StudioTTSService:
         progress_cb: Callable[[float, str], None] | None = None,
     ) -> TTSJobOutput:
         """
-        Озвучивает короткие и длинные тексты с чекпоинтом после каждого фрагмента
+        Озвучивает короткие и длинные тексты с чекпоинтом после каждого фрагмента,
+        поддержкой режима «Максимум» (4 дубля + Whisper + сходство голоса)
         и финальным мастерингом до -14 LUFS без перегруза.
         """
         if not text or not text.strip():
@@ -179,6 +193,7 @@ class StudioTTSService:
         self.config.require_disk_space()
         voice = self.voices.get_voice(voice_id)
         actual_engine = self.resolve_engine_for_voice(engine, voice)
+        is_max = quality_mode == "maximum"
 
         prepared, chunks = self.preview_text(
             text,
@@ -191,12 +206,28 @@ class StudioTTSService:
         if not chunks:
             raise ValueError("После очистки служебных тегов не осталось текста для озвучки.")
 
+        eff_style, eff_expr = resolve_emotion_prosody(
+            prepared.detected_emotion,
+            prepared.language,
+            base_style_instruct=style_instruct,
+            base_expressiveness=expressiveness,
+        )
+        ref_wav = voice.resolve_reference_for_emotion(prepared.detected_emotion)
+        ref_txt = voice.resolve_reference_text_for_emotion(prepared.detected_emotion)
+        cross_lingual = bool(
+            ref_wav
+            and voice.language_hint
+            and voice.language_hint.lower()[:2] != prepared.language.lower()[:2]
+        )
+
         params_fp = {
+            "quality_mode": "maximum" if is_max else "fast",
             "stability": round(float(stability), 3),
-            "expressiveness": round(float(expressiveness), 3),
-            "style_instruct": style_instruct.strip(),
+            "expressiveness": round(float(eff_expr), 3),
+            "style_instruct": eff_style.strip(),
             "sentence_pause_ms": int(sentence_pause_ms),
             "speed": round(float(speed), 3),
+            "emotion": prepared.detected_emotion or "",
         }
         job_id = explicit_job_id or self.checkpoints.compute_job_id(
             engine=actual_engine,
@@ -218,7 +249,6 @@ class StudioTTSService:
             for c in chunks
         ]
         if not resume_if_exists and self.checkpoints.manifest_path(job_id).exists():
-            # Принудительная перегенерация с нуля
             for old_wav in job_dir.glob("chunk_*.wav"):
                 old_wav.unlink(missing_ok=True)
             self.checkpoints.manifest_path(job_id).unlink(missing_ok=True)
@@ -233,7 +263,6 @@ class StudioTTSService:
             params=params_fp,
         )
 
-        # Определяем, нужно ли вообще загружать модель (вдруг все фрагменты уже были готовы до обрыва)
         pending_indices = [
             c.index
             for c in chunks
@@ -243,60 +272,135 @@ class StudioTTSService:
             )
         ]
         resumed_count = len(chunks) - len(pending_indices)
+        total = len(chunks)
 
-        adapter: BaseTTSAdapter | None = None
+        all_chunk_takes: dict[int, list[TakeCandidate]] = {}
+
         if pending_indices:
             if progress_cb:
                 progress_cb(0.05, f"Подготовка модели ({actual_engine})...")
-            adapter_proto = self.model_manager.acquire(
+            adapter: BaseTTSAdapter = self.model_manager.acquire(  # type: ignore[assignment]
                 actual_engine,
                 progress_cb=(lambda msg: progress_cb(0.08, msg)) if progress_cb else None,
             )
-            adapter = adapter_proto  # type: ignore[assignment]
+            num_takes = 4 if is_max else 1
+            base_s = seed if seed is not None else 500
 
-        ref_wav = voice.resolve_reference_for_emotion(prepared.detected_emotion)
-        cross_lingual = bool(
-            ref_wav
-            and voice.language_hint
-            and voice.language_hint.lower()[:2] != prepared.language.lower()[:2]
-        )
+            for pos, c_idx in enumerate(pending_indices):
+                chunk = chunks[c_idx]
+                if not is_max:
+                    if progress_cb:
+                        frac = 0.12 + 0.76 * (c_idx / max(1, total))
+                        progress_cb(frac, f"Озвучка фрагмента {c_idx + 1} из {total}...")
+                    c_seed = (seed + c_idx) if seed is not None else None
+                    res = adapter.synthesize(
+                        SynthesisRequest(
+                            text=chunk.engine_text,
+                            language=prepared.language,
+                            speaker_id=voice.qwen_speaker_id,
+                            reference_wav=ref_wav,
+                            reference_text=ref_txt,
+                            style_instruct=eff_style,
+                            stability=stability,
+                            expressiveness=eff_expr,
+                            seed=c_seed,
+                            extra={"cross_lingual_clone": cross_lingual},
+                        )
+                    )
+                    chunk_wav_path = job_dir / f"chunk_{c_idx:04d}.wav"
+                    sf.write(str(chunk_wav_path), res.audio, res.sample_rate, subtype="PCM_16")
+                    self.checkpoints.mark_chunk_done(ckpt, c_idx, chunk_wav_path)
+                else:
+                    c_takes: list[TakeCandidate] = []
+                    for t_num in range(1, num_takes + 1):
+                        if progress_cb:
+                            step_idx = pos * num_takes + t_num
+                            frac = 0.10 + 0.45 * (step_idx / max(1, len(pending_indices) * num_takes))
+                            progress_cb(
+                                frac,
+                                f"Фрагмент {c_idx + 1}/{total}, дубль {t_num}/4...",
+                            )
+                        t_seed = int(base_s) + c_idx * 89 + t_num * 29
+                        t_stab = _MAX_STABILITY_STEPS[(t_num - 1) % len(_MAX_STABILITY_STEPS)]
+                        res = adapter.synthesize(
+                            SynthesisRequest(
+                                text=chunk.engine_text,
+                                language=prepared.language,
+                                speaker_id=voice.qwen_speaker_id,
+                                reference_wav=ref_wav,
+                                reference_text=ref_txt,
+                                style_instruct=eff_style,
+                                stability=t_stab,
+                                expressiveness=eff_expr,
+                                seed=t_seed,
+                                extra={"cross_lingual_clone": cross_lingual},
+                            )
+                        )
+                        t_audio, t_stats = master_voice_audio(
+                            res.audio,
+                            res.sample_rate,
+                            speed=speed,
+                            target_lufs=self.config.target_lufs,
+                            true_peak_dbtp=self.config.true_peak_dbtp,
+                        )
+                        take_path = job_dir / f"chunk_{c_idx:04d}_take_{t_num}.wav"
+                        sf.write(str(take_path), t_audio, t_stats.sample_rate, subtype="PCM_16")
+                        c_takes.append(
+                            TakeCandidate(
+                                take_index=t_num,
+                                wav_path=str(take_path),
+                                duration_sec=t_stats.duration_sec,
+                                lufs=t_stats.lufs,
+                                seed=t_seed,
+                            )
+                        )
+                    all_chunk_takes[c_idx] = c_takes
+
+            if is_max and all_chunk_takes:
+                if progress_cb:
+                    progress_cb(0.58, "Проверка 4 дублей через faster-whisper...")
+                whisper: FasterWhisperAdapter = self.model_manager.acquire(  # type: ignore[assignment]
+                    "faster_whisper",
+                    progress_cb=(lambda m: progress_cb(0.60, m)) if progress_cb else None,
+                )
+                for c_idx, c_takes in all_chunk_takes.items():
+                    exp_txt = chunks[c_idx].engine_text
+                    for tk in c_takes:
+                        tr = whisper.transcribe(tk.wav_path, language=prepared.language, word_timestamps=False)
+                        rep = evaluate_transcript_accuracy(
+                            exp_txt,
+                            tr.text,
+                            language=prepared.language,
+                            normalizer=self.normalizer,
+                        )
+                        tk.transcript = tr.text
+                        tk.missing_words = rep.missing_words
+                        tk.extra_words = rep.extra_words
+                        tk.substituted_words = rep.substituted_words
+                        tk.wer = rep.wer
+                        tk.passed_word_check = rep.passed
+
+                if progress_cb:
+                    progress_cb(0.78, "Оценка сходства с эталоном голоса...")
+                sim_ad: SpeakerSimilarityAdapter = self.model_manager.acquire(  # type: ignore[assignment]
+                    "speaker_sim",
+                    progress_cb=(lambda m: progress_cb(0.80, m)) if progress_cb else None,
+                )
+                for c_idx, c_takes in all_chunk_takes.items():
+                    scores = sim_ad.score_takes([t.wav_path for t in c_takes], reference_wav=ref_wav)
+                    for tk, sc in zip(c_takes, scores):
+                        tk.voice_similarity = round(float(sc), 4)
+                    best_i = select_best_take(c_takes)
+                    best_take = c_takes[best_i]
+                    chunk_wav_path = job_dir / f"chunk_{c_idx:04d}.wav"
+                    w_audio, w_sr = sf.read(best_take.wav_path, dtype="float32", always_2d=False)
+                    sf.write(str(chunk_wav_path), w_audio, int(w_sr), subtype="PCM_16")
+                    self.checkpoints.mark_chunk_done(ckpt, c_idx, chunk_wav_path)
 
         assembled_inputs: list[tuple[np.ndarray, int, int]] = []
-        total = len(chunks)
-
         for chunk in chunks:
-            idx_key = str(chunk.index)
-            chunk_wav_path = job_dir / f"chunk_{chunk.index:04d}.wav"
-
-            if idx_key in ckpt.completed_chunks and Path(ckpt.completed_chunks[idx_key]).exists():
-                saved_path = Path(ckpt.completed_chunks[idx_key])
-                seg_audio, seg_sr = sf.read(str(saved_path), dtype="float32", always_2d=False)
-            else:
-                assert adapter is not None
-                if progress_cb:
-                    frac = 0.12 + 0.76 * (chunk.index / max(1, total))
-                    progress_cb(
-                        frac,
-                        f"Озвучка фрагмента {chunk.index + 1} из {total}...",
-                    )
-                chunk_seed = (seed + chunk.index) if seed is not None else None
-                req = SynthesisRequest(
-                    text=chunk.engine_text,
-                    language=prepared.language,
-                    speaker_id=voice.qwen_speaker_id,
-                    reference_wav=ref_wav,
-                    reference_text=voice.reference_text,
-                    style_instruct=style_instruct,
-                    stability=stability,
-                    expressiveness=expressiveness,
-                    seed=chunk_seed,
-                    extra={"cross_lingual_clone": cross_lingual},
-                )
-                res = adapter.synthesize(req)
-                sf.write(str(chunk_wav_path), res.audio, res.sample_rate, subtype="PCM_16")
-                self.checkpoints.mark_chunk_done(ckpt, chunk.index, chunk_wav_path)
-                seg_audio, seg_sr = res.audio, res.sample_rate
-
+            saved_path = Path(ckpt.completed_chunks[str(chunk.index)])
+            seg_audio, seg_sr = sf.read(str(saved_path), dtype="float32", always_2d=False)
             assembled_inputs.append(
                 (np.asarray(seg_audio, dtype=np.float32), int(seg_sr), chunk.pause_after_ms)
             )
@@ -304,10 +408,12 @@ class StudioTTSService:
         if progress_cb:
             progress_cb(0.92, "Мастеринг звука: удаление щелчков, выравнивание и -14 LUFS...")
 
+        # В режиме «Максимум» скорость уже применена к каждому из 4 дублей для точного ручного прослушивания
+        effective_assemble_speed = 1.0 if is_max else speed
         master_audio, stats = assemble_chunks(
             assembled_inputs,
             target_sr=self.config.default_sample_rate,
-            speed=speed,
+            speed=effective_assemble_speed,
             target_lufs=self.config.target_lufs,
             true_peak_dbtp=self.config.true_peak_dbtp,
             level_between_segments=(total > 1),
@@ -325,9 +431,11 @@ class StudioTTSService:
         ckpt.status = "completed"
         self.checkpoints.save(ckpt)
 
+        first_chunk_takes = all_chunk_takes.get(0)
+
         history_entry = self.history.add_entry(
             kind="tts",
-            engine=actual_engine,
+            engine=f"{actual_engine} ({quality_mode})",
             voice_id=voice.voice_id,
             voice_name=voice.name,
             language=prepared.language,
@@ -354,6 +462,7 @@ class StudioTTSService:
             engine_used=actual_engine,
             voice_used=voice,
             history_entry=history_entry,
+            takes=first_chunk_takes,
         )
 
     def get_incomplete_checkpoint(self) -> SynthesisCheckpoint | None:
@@ -375,6 +484,7 @@ class StudioTTSService:
             voice_id=ckpt.voice_id,
             engine=ckpt.engine,
             language=ckpt.language,
+            quality_mode=str(params.get("quality_mode", "fast")),
             speed=float(params.get("speed", 1.0)),
             sentence_pause_ms=int(params.get("sentence_pause_ms", 280)),
             stability=float(params.get("stability", 0.65)),

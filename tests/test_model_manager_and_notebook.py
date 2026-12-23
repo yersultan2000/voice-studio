@@ -145,7 +145,7 @@ def test_notebook_structure_verification_cell_and_embedded_bundle() -> None:
 
     all_src = "\n".join("".join(cell["source"]) for cell in nb["cells"])
     assert "colab.research.google.com/github/yersultan2000/voice-studio/blob/main/voice_studio.ipynb" in all_src
-    assert "run_stage1_verification" in all_src
+    assert "run_studio_verification" in all_src
     assert "launch_studio" in all_src
 
     # Проверяем, что встроенный архив в ноутбуке распаковывается и совпадает с актуальными файлами пакета
@@ -155,6 +155,7 @@ def test_notebook_structure_verification_cell_and_embedded_bundle() -> None:
     with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:gz") as tf:
         names = set(tf.getnames())
     assert "voice_studio/services/tts_service.py" in names
+    assert "voice_studio/services/dialogue_service.py" in names
     assert "voice_studio/ui/app.py" in names
 
     # Запускаем реальную функцию ячейки «Проверка» (без GPU)

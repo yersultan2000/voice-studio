@@ -146,9 +146,10 @@ def prepare_clone_reference(
     target_sr: int = 24000,
     denoise: bool = True,
     auto_trim_over_30s: bool = True,
+    min_seconds: float = MIN_CLONE_SECONDS,
 ) -> CloneSampleReport:
     """
-    Проверяет образец голоса для Voice Cloning (обязательный диапазон 5–30 секунд),
+    Проверяет образец голоса (по умолчанию обязательный диапазон 5–30 секунд для Voice Cloning),
     выполняет автоочистку шума, обрезку краевой тишины и нормализацию до -16 LUFS.
     """
     src = Path(input_audio_path)
@@ -159,10 +160,10 @@ def prepare_clone_reference(
     mono = resample_audio(raw_audio, int(orig_sr), target_sr)
     orig_dur = round(mono.size / float(target_sr), 2)
 
-    if orig_dur < MIN_CLONE_SECONDS:
+    if orig_dur < min_seconds:
         raise ValueError(
             f"Образец слишком короткий ({orig_dur:.1f} сек). "
-            f"Для качественного клонирования нужна запись от {int(MIN_CLONE_SECONDS)} до {int(MAX_CLONE_SECONDS)} секунд."
+            f"Нужна запись от {min_seconds:g} до {int(MAX_CLONE_SECONDS)} секунд."
         )
 
     reduction_db = 0.0
@@ -180,10 +181,10 @@ def prepare_clone_reference(
     )
 
     active_dur = mono.size / float(target_sr)
-    if active_dur < MIN_CLONE_SECONDS:
+    if active_dur < min_seconds:
         raise ValueError(
             f"После удаления тишины осталось только {active_dur:.1f} сек чистой речи "
-            f"(нужно минимум {int(MIN_CLONE_SECONDS)} сек). Запишите чуть более длинную фразу."
+            f"(нужно минимум {min_seconds:g} сек). Запишите чуть более длинную фразу."
         )
 
     was_trimmed = False

@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import html
 import inspect
+import shutil
 from pathlib import Path
 from typing import Any
 
 from voice_studio.adapters.base import VoiceDesignCandidate
+from voice_studio.audio.postprocess import export_audio
+from voice_studio.dialogue.parser import extract_characters, parse_dialogue_script
+from voice_studio.dialogue.project import DialogueProject
+from voice_studio.quality.take_selector import TakeCandidate
+from voice_studio.services.dialogue_service import DialogueService
 from voice_studio.services.tts_service import StudioTTSService
 from voice_studio.ui.theme import STUDIO_CSS
-from voice_studio.voices.library import ConsentRequiredError
+from voice_studio.voices.library import (
+    EMOTION_LABELS_RU,
+    SUPPORTED_EMOTION_SLOTS,
+    ConsentRequiredError,
+)
 
 ENGINE_CHOICES: list[tuple[str, str]] = [
     ("Qwen3-TTS (Готовые голоса + Клон)", "qwen_custom"),
@@ -21,6 +31,15 @@ LANGUAGE_CHOICES: list[tuple[str, str]] = [
     ("Автоопределение (RU / EN)", "auto"),
     ("Русский", "ru"),
     ("Английский", "en"),
+]
+
+QUALITY_MODE_CHOICES: list[tuple[str, str]] = [
+    ("Быстро (1 дубль)", "fast"),
+    ("Максимум (4 дубля + отбор Whisper и сходство)", "maximum"),
+]
+
+EMOTION_DROPDOWN_CHOICES: list[tuple[str, str]] = [
+    (EMOTION_LABELS_RU[k], k) for k in SUPPORTED_EMOTION_SLOTS
 ]
 
 
@@ -60,8 +79,6 @@ def _format_telemetry_html(service: StudioTTSService) -> str:
 
 
 def _voice_choices(service: StudioTTSService, engine: str | None = None) -> list[tuple[str, str]]:
-    # Для выбора "qwen_custom" показываем и встроенные тембры Qwen, и клонированные/созданные голоса
-    # (сервис сам прозрачно переключает Qwen CustomVoice <-> Qwen Base).
     if engine == "chatterbox_v3":
         voices = service.voices.list_voices("chatterbox_v3")
     else:
@@ -79,14 +96,74 @@ def _voice_choices(service: StudioTTSService, engine: str | None = None) -> list
     return [(f"{v.name} [{tag_map.get(v.source, v.source)}]", v.voice_id) for v in voices]
 
 
+def _custom_voice_choices(service: StudioTTSService) -> list[tuple[str, str]]:
+    voices = [v for v in service.voices.list_voices(None) if not v.source.startswith("builtin_")]
+    return [(f"{v.name} ({len(v.emotion_samples)} эмоц.)", v.voice_id) for v in voices]
+
+
 def _format_history_options(service: StudioTTSService) -> list[tuple[str, str]]:
     entries = service.history.list_entries(limit=60)
     opts: list[tuple[str, str]] = []
     for e in entries:
-        snippet = e.raw_text.replace("\n", " ").strip()[:34]
-        label = f"{e.created_at[11:19]} | {e.voice_name[:16]} | {snippet}"
+        snippet = e.raw_text.replace("\n", " ").strip()[:32]
+        label = f"{e.created_at[11:19]} | {e.voice_name[:15]} | {snippet}"
         opts.append((label, e.entry_id))
     return opts
+
+
+def _format_project_options(dlg_service: DialogueService) -> list[tuple[str, str]]:
+    projects = dlg_service.projects.list_projects(limit=40)
+    return [
+        (
+            f"{p.title[:24]} ({p.completed_lines_count}/{len(p.lines)} репл.)",
+            p.project_id,
+        )
+        for p in projects
+    ]
+
+
+def _format_char_map_summary(service: StudioTTSService, char_map: dict[str, str]) -> str:
+    if not char_map:
+        return "Нажмите «Разобрать роли», чтобы сопоставить персонажам голоса."
+    lines: list[str] = []
+    for char_name, vid in char_map.items():
+        try:
+            v = service.voices.get_voice(vid)
+            v_title = v.name
+            emos = ", ".join(EMOTION_LABELS_RU.get(k, k) for k in v.emotion_samples)
+            emo_note = f" [эмоции: {emos}]" if emos else ""
+        except KeyError:
+            v_title = vid
+            emo_note = ""
+        lines.append(f"{char_name} -> {v_title}{emo_note}")
+    return "\n".join(lines)
+
+
+def _format_dialogue_line_choices(project: DialogueProject) -> list[tuple[str, int]]:
+    out: list[tuple[str, int]] = []
+    for ln in project.lines:
+        emo_ru = EMOTION_LABELS_RU.get(ln.emotion, ln.emotion)
+        mark = "готово" if ln.is_ready else "ожидает"
+        out.append(
+            (
+                f"#{ln.line_index + 1} [{mark}] {ln.speaker} ({emo_ru}): {ln.subtitle_text[:30]}",
+                ln.line_index,
+            )
+        )
+    return out
+
+
+def _format_takes_diagnostics(takes: list[TakeCandidate] | None) -> str:
+    if not takes:
+        return "Дубли ещё не созданы."
+    rows: list[str] = []
+    for tk in takes:
+        rows.append(tk.format_badge())
+        if tk.transcript:
+            rows.append(f"   Whisper: «{tk.transcript}»")
+        if tk.selection_reason:
+            rows.append(f"   Решение: {tk.selection_reason}")
+    return "\n".join(rows)
 
 
 def build_gradio_app(service: StudioTTSService | None = None) -> Any:
@@ -97,6 +174,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
     import gradio as gr
 
     svc = service or StudioTTSService()
+    dlg = DialogueService(svc)
 
     blocks_kwargs: dict[str, Any] = {"title": "ДУБЛЬ — Студия речевого монтажа"}
     if "analytics_enabled" in inspect.signature(gr.Blocks.__init__).parameters:
@@ -106,6 +184,10 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
 
     with gr.Blocks(**blocks_kwargs) as demo:
         design_candidates_state = gr.State([])
+        tts_takes_state = gr.State([])
+        tts_last_wav_state = gr.State("")
+        dlg_project_id_state = gr.State("")
+        dlg_char_map_state = gr.State({})
 
         gr.HTML(
             '<div class="dubl-header">'
@@ -130,6 +212,11 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     value=default_voice_val,
                     label="Голос",
                 )
+                tts_quality = gr.Radio(
+                    choices=QUALITY_MODE_CHOICES,
+                    value="fast",
+                    label="Режим качества",
+                )
                 tts_lang = gr.Dropdown(
                     choices=LANGUAGE_CHOICES,
                     value="auto",
@@ -140,8 +227,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     label="Текст для озвучки",
                     placeholder=(
                         "Введите текст на русском или английском. "
-                        "Ударение можно ставить знаком + перед гласной (з+амок, зам+ок), "
-                        "паузу — тегом [пауза 0.6с]."
+                        "Ударение: знак + перед гласной (з+амок), эмоция: [злой], пауза: [пауза 0.6с]."
                     ),
                 )
 
@@ -199,7 +285,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     interactive=False,
                 )
 
-                btn_synthesize = gr.Button("Озвучить текст (режим «Быстро»)", variant="primary")
+                btn_synthesize = gr.Button("Озвучить текст", variant="primary")
                 btn_resume = gr.Button("Продолжить незавершённую озвучку после обрыва", variant="secondary")
 
                 tts_status = gr.HTML("")
@@ -212,18 +298,165 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     visible=False,
                 )
 
-            # 2. ДИАЛОГ (Этап 2)
+                with gr.Accordion("Дубли режима «Максимум» (прослушивание и ручной выбор)", open=False):
+                    tts_takes_report = gr.Textbox(
+                        lines=5,
+                        label="Отчёт Whisper и сходства голоса по 4 дублям",
+                        interactive=False,
+                    )
+                    tts_take_p1 = gr.Audio(label="Дубль 1", type="filepath")
+                    tts_take_p2 = gr.Audio(label="Дубль 2", type="filepath")
+                    tts_take_p3 = gr.Audio(label="Дубль 3", type="filepath")
+                    tts_take_p4 = gr.Audio(label="Дубль 4", type="filepath")
+                    tts_take_pick = gr.Radio(
+                        choices=[("Дубль 1", 1), ("Дубль 2", 2), ("Дубль 3", 3), ("Дубль 4", 4)],
+                        value=1,
+                        label="Ручной выбор дубля",
+                    )
+                    btn_tts_pick_take = gr.Button("Сделать выбранный дубль мастером", variant="secondary")
+
+            # 2. ДИАЛОГ (Этап 2 — полная реализация)
             with gr.Tab("Диалог"):
-                gr.HTML(
-                    '<div class="dubl-stage-note">'
-                    "<strong>Этап 2 — Многоголосые диалоги и режим «Максимум»</strong><br>"
-                    "Разбор сценария «Имя: [эмоция] реплика», перегенерация отдельной реплики, "
-                    "наборы эмоциональных образцов и автоотбор лучшего из 4 дублей через Whisper "
-                    "подключаются на этапе 2 без заглушек."
-                    "</div>"
+                with gr.Accordion("Проекты на Google Диске", open=False):
+                    dlg_saved_projects = gr.Dropdown(
+                        choices=_format_project_options(dlg),
+                        label="Сохранённые проекты диалогов",
+                    )
+                    btn_dlg_load_proj = gr.Button("Загрузить выбранный проект", variant="secondary")
+                    btn_dlg_refresh_projs = gr.Button("Обновить список проектов", variant="secondary")
+
+                dlg_title = gr.Textbox(
+                    label="Название проекта диалога",
+                    value="Сцена 1",
+                )
+                dlg_engine = gr.Dropdown(
+                    choices=ENGINE_CHOICES,
+                    value="qwen_custom",
+                    label="Движок синтеза диалога",
+                )
+                dlg_quality = gr.Radio(
+                    choices=QUALITY_MODE_CHOICES,
+                    value="fast",
+                    label="Режим качества реплик",
+                )
+                dlg_script = gr.Textbox(
+                    lines=7,
+                    label="Сценарий («Имя: [эмоция] реплика»)",
+                    value=(
+                        "Анна: [радостный] Привет! Наконец-то запись готова.\n"
+                        "Виктор: [спокойный] Проверим баланс голосов и паузы.\n"
+                        "Анна: [шёпот] Только тише, сейчас начнётся эфир."
+                    ),
+                )
+                btn_dlg_parse = gr.Button("Разобрать роли и назначить голоса", variant="secondary")
+
+                dlg_char_select = gr.Dropdown(
+                    choices=[],
+                    label="Персонаж сценария",
+                )
+                dlg_char_voice = gr.Dropdown(
+                    choices=initial_voices,
+                    value=default_voice_val,
+                    label="Голос выбранного персонажа",
+                )
+                btn_dlg_assign_voice = gr.Button("Закрепить голос за персонажем", variant="secondary")
+                dlg_char_summary = gr.Textbox(
+                    lines=3,
+                    label="Таблица ролей и голосов",
+                    interactive=False,
                 )
 
-            # 3. ГОЛОСА (Voice Design, Voice Cloning, Библиотека)
+                with gr.Accordion("Тайминг, скорость и формат экспорта", open=False):
+                    dlg_lang = gr.Dropdown(
+                        choices=LANGUAGE_CHOICES,
+                        value="auto",
+                        label="Язык диалога",
+                    )
+                    dlg_pause_ms = gr.Slider(
+                        minimum=100,
+                        maximum=1200,
+                        value=360,
+                        step=20,
+                        label="Пауза между репликами (мс)",
+                    )
+                    dlg_speed = gr.Slider(
+                        minimum=0.65,
+                        maximum=1.45,
+                        value=1.0,
+                        step=0.05,
+                        label="Скорость речи (WSOLA)",
+                    )
+                    dlg_stability = gr.Slider(
+                        minimum=0.1,
+                        maximum=1.0,
+                        value=0.65,
+                        step=0.05,
+                        label="Стабильность",
+                    )
+                    dlg_expressiveness = gr.Slider(
+                        minimum=0.0,
+                        maximum=1.0,
+                        value=0.50,
+                        step=0.05,
+                        label="Базовая выразительность",
+                    )
+                    dlg_export_mp3 = gr.Checkbox(
+                        value=True,
+                        label="Экспортировать также MP3 (к WAV, SRT и ZIP)",
+                    )
+
+                btn_dlg_synth = gr.Button("Озвучить диалог / Продолжить с готовой реплики", variant="primary")
+                dlg_status = gr.HTML("")
+                dlg_master_audio = gr.Audio(
+                    label="Мастер-дорожка диалога (WAV, -14 LUFS)",
+                    type="filepath",
+                )
+
+                with gr.Accordion("Экспорт проекта (WAV / MP3 / SRT / ZIP)", open=False):
+                    dlg_file_wav = gr.File(label="Скачать WAV (-14 LUFS)")
+                    dlg_file_mp3 = gr.File(label="Скачать MP3 (192 кбит/с)")
+                    dlg_file_srt = gr.File(label="Скачать субтитры SRT (с таймкодами реплик)")
+                    dlg_file_zip = gr.File(label="Скачать полный монтажный пакет ZIP (мастер + реплики + SRT)")
+
+                gr.Markdown("### Построчный контроль дублей и перегенерация одной реплики")
+                dlg_line_picker = gr.Dropdown(
+                    choices=[],
+                    label="Выберите реплику диалога",
+                )
+                dlg_line_text_edit = gr.Textbox(
+                    lines=2,
+                    label="Текст выбранной реплики",
+                )
+                dlg_line_emotion_edit = gr.Dropdown(
+                    choices=EMOTION_DROPDOWN_CHOICES,
+                    value="calm",
+                    label="Эмоция реплики (тег не читается вслух)",
+                )
+                dlg_line_regen_mode = gr.Radio(
+                    choices=QUALITY_MODE_CHOICES,
+                    value="fast",
+                    label="Режим перегенерации этой реплики",
+                )
+                btn_dlg_regen_one = gr.Button("Перегенерировать только эту реплику", variant="primary")
+
+                dlg_line_takes_info = gr.Textbox(
+                    lines=5,
+                    label="Дубли выбранной реплики (проверка Whisper и сходство голоса)",
+                    interactive=False,
+                )
+                dlg_take_p1 = gr.Audio(label="Реплика — Дубль 1", type="filepath")
+                dlg_take_p2 = gr.Audio(label="Реплика — Дубль 2", type="filepath")
+                dlg_take_p3 = gr.Audio(label="Реплика — Дубль 3", type="filepath")
+                dlg_take_p4 = gr.Audio(label="Реплика — Дубль 4", type="filepath")
+
+                dlg_take_pick_radio = gr.Radio(
+                    choices=[("Дубль 1", 1), ("Дубль 2", 2), ("Дубль 3", 3), ("Дубль 4", 4)],
+                    value=1,
+                    label="Активный дубль для этой реплики",
+                )
+                btn_dlg_apply_take = gr.Button("Подставить выбранный дубль в мастер диалога", variant="secondary")
+
+            # 3. ГОЛОСА (Клонирование, Дизайн, Эмоции персонажа, Библиотека)
             with gr.Tab("Голоса"):
                 with gr.Tabs():
                     with gr.Tab("Клонирование"):
@@ -257,6 +490,42 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                         clone_status = gr.HTML("")
                         clone_cleaned_preview = gr.Audio(
                             label="Очищенный эталон (сохранён на Google Диск)",
+                            type="filepath",
+                        )
+
+                    with gr.Tab("Эмоции персонажа"):
+                        emo_custom_voices = _custom_voice_choices(svc)
+                        emo_voice_dropdown = gr.Dropdown(
+                            choices=emo_custom_voices,
+                            value=emo_custom_voices[0][1] if emo_custom_voices else None,
+                            label="Персонаж (клонированный или созданный голос)",
+                        )
+                        emo_slot_dropdown = gr.Dropdown(
+                            choices=EMOTION_DROPDOWN_CHOICES,
+                            value="angry",
+                            label="Эмоция для загрузки образца ([спокойный], [злой], [грустный], [радостный], [шёпот])",
+                        )
+                        emo_audio_in = gr.Audio(
+                            label="Образец голоса в выбранной эмоции (3–30 сек)",
+                            type="filepath",
+                        )
+                        emo_ref_text = gr.Textbox(
+                            lines=2,
+                            label="Текст эмоционального образца (необязательно)",
+                        )
+                        emo_consent = gr.Checkbox(
+                            value=False,
+                            label="Это мой голос или есть разрешение",
+                        )
+                        btn_emo_save = gr.Button("Очистить шум и сохранить образец эмоции", variant="primary")
+                        emo_status = gr.HTML("")
+                        emo_slots_summary = gr.Textbox(
+                            lines=3,
+                            label="Загруженные эмоции выбранного персонажа",
+                            interactive=False,
+                        )
+                        emo_slot_preview = gr.Audio(
+                            label="Прослушать сохранённый образец этой эмоции",
                             type="filepath",
                         )
 
@@ -350,7 +619,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     "</div>"
                 )
 
-            # 7. ИНСТРУМЕНТЫ (Словарь произношения + Память и Диск)
+            # 7. ИНСТРУМЕНТЫ
             with gr.Tab("Инструменты"):
                 gr.Markdown("### Словарь произношения и ударений (Google Диск)")
                 dict_editor = gr.Textbox(
@@ -377,7 +646,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 hist_audio = gr.Audio(label="Прослушать запись из истории", type="filepath")
                 hist_details = gr.Textbox(lines=4, label="Параметры генерации", interactive=False)
 
-        # --- Обработчики событий ---
+        # --- Обработчики ОЗВУЧКИ ---
 
         def _on_engine_change(engine_val: str) -> Any:
             choices = _voice_choices(svc, engine_val)
@@ -403,6 +672,11 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     apply_dictionary=dict_val,
                     sentence_pause_ms=int(pause_val),
                 )
+                emo_note = (
+                    f", эмоция: {EMOTION_LABELS_RU.get(prepared.detected_emotion, prepared.detected_emotion)}"
+                    if prepared.detected_emotion
+                    else ""
+                )
                 lines = [
                     f"[{c.index + 1}/{len(chunks)}] {c.inspector_text}"
                     + (f"  (пауза {c.pause_after_ms} мс)" if c.pause_after_ms else "")
@@ -411,7 +685,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 return (
                     "\n".join(lines),
                     _status_html(
-                        f"Текст подготовлен: язык {prepared.language.upper()}, фрагментов: {len(chunks)}."
+                        f"Текст подготовлен: язык {prepared.language.upper()}, фрагментов: {len(chunks)}{emo_note}."
                     ),
                 )
             except Exception as exc:
@@ -423,10 +697,23 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             outputs=[tts_prepared_preview, tts_status],
         )
 
+        def _unpack_take_players(takes: list[TakeCandidate] | None) -> tuple[str | None, str | None, str | None, str | None, int]:
+            paths: list[str | None] = [None, None, None, None]
+            selected_num = 1
+            if takes:
+                for idx in range(min(4, len(takes))):
+                    tk = takes[idx]
+                    if Path(tk.wav_path).exists():
+                        paths[idx] = tk.wav_path
+                    if tk.is_selected:
+                        selected_num = tk.take_index
+            return paths[0], paths[1], paths[2], paths[3], selected_num
+
         def _on_synthesize(
             raw_txt: str,
             voice_val: str,
             eng_val: str,
+            qual_val: str,
             lang_val: str,
             speed_val: float,
             pause_val: int,
@@ -437,7 +724,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             dict_val: bool,
             mp3_val: bool,
             progress: Any = gr.Progress(),
-        ) -> tuple[str | None, Any, str, str, str, Any]:
+        ) -> tuple[Any, ...]:
             try:
                 if not voice_val:
                     raise ValueError("Выберите голос из списка.")
@@ -446,6 +733,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     voice_id=voice_val,
                     engine=eng_val,
                     language=lang_val,
+                    quality_mode=qual_val,
                     speed=float(speed_val),
                     sentence_pause_ms=int(pause_val),
                     stability=float(stab_val),
@@ -461,8 +749,9 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     if out.resumed_chunks
                     else ""
                 )
+                mode_label = "Максимум (4 дубля)" if qual_val == "maximum" else "Быстро"
                 msg = (
-                    f"Готово: {out.stats.duration_sec:.1f} сек | "
+                    f"Готово [{mode_label}]: {out.stats.duration_sec:.1f} сек | "
                     f"Громкость {out.stats.lufs:.1f} LUFS | Пик {out.stats.peak_dbfs:.1f} dBFS | "
                     f"Фрагментов: {out.total_chunks}{resume_note}"
                 )
@@ -471,6 +760,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     if out.mp3_path and out.mp3_path.exists()
                     else gr.update(value=None, visible=False)
                 )
+                p1, p2, p3, p4, sel_num = _unpack_take_players(out.takes)
                 return (
                     str(out.wav_path),
                     mp3_upd,
@@ -478,6 +768,14 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     _status_html(msg),
                     _format_telemetry_html(svc),
                     gr.update(choices=_format_history_options(svc)),
+                    out.takes or [],
+                    str(out.wav_path),
+                    _format_takes_diagnostics(out.takes),
+                    p1,
+                    p2,
+                    p3,
+                    p4,
+                    sel_num,
                 )
             except Exception as exc:
                 return (
@@ -487,6 +785,14 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     _status_html(f"Ошибка озвучки: {exc}", is_error=True),
                     _format_telemetry_html(svc),
                     gr.update(),
+                    [],
+                    "",
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    1,
                 )
 
         btn_synthesize.click(
@@ -495,6 +801,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 tts_text,
                 tts_voice,
                 tts_engine,
+                tts_quality,
                 tts_lang,
                 tts_speed,
                 tts_pause,
@@ -512,7 +819,57 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 tts_status,
                 telemetry_box,
                 hist_dropdown,
+                tts_takes_state,
+                tts_last_wav_state,
+                tts_takes_report,
+                tts_take_p1,
+                tts_take_p2,
+                tts_take_p3,
+                tts_take_p4,
+                tts_take_pick,
             ],
+        )
+
+        def _on_tts_pick_take(
+            takes: list[TakeCandidate],
+            picked_num: int,
+            last_wav_str: str,
+            mp3_val: bool,
+        ) -> tuple[str | None, Any, str, str]:
+            try:
+                if not takes:
+                    raise ValueError("Сначала выполните озвучку в режиме «Максимум».")
+                chosen: TakeCandidate | None = None
+                for tk in takes:
+                    tk.is_selected = tk.take_index == int(picked_num)
+                    if tk.is_selected:
+                        tk.selection_reason = "Выбран вручную пользователем"
+                        chosen = tk
+                if chosen is None or not Path(chosen.wav_path).exists():
+                    raise ValueError(f"Дубль №{picked_num} не найден.")
+                dst = Path(last_wav_str) if last_wav_str else Path(chosen.wav_path)
+                if Path(chosen.wav_path).resolve() != dst.resolve():
+                    shutil.copy2(chosen.wav_path, dst)
+                mp3_upd = gr.update()
+                if mp3_val:
+                    import soundfile as sf
+
+                    arr, sr = sf.read(str(dst), dtype="float32", always_2d=False)
+                    mp3_p = export_audio(arr, int(sr), dst.with_suffix(""), fmt="mp3")
+                    mp3_upd = gr.update(value=str(mp3_p), visible=True)
+                return (
+                    str(dst),
+                    mp3_upd,
+                    _format_takes_diagnostics(takes),
+                    _status_html(f"Дубль №{picked_num} установлен как мастер-дорожка."),
+                )
+            except Exception as exc:
+                return None, gr.update(), _format_takes_diagnostics(takes), _status_html(str(exc), is_error=True)
+
+        btn_tts_pick_take.click(
+            _on_tts_pick_take,
+            inputs=[tts_takes_state, tts_take_pick, tts_last_wav_state, tts_export_mp3],
+            outputs=[tts_audio_out, tts_mp3_file, tts_takes_report, tts_status],
         )
 
         def _on_resume(
@@ -556,6 +913,473 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             outputs=[tts_audio_out, tts_mp3_file, tts_status, telemetry_box, hist_dropdown],
         )
 
+        # --- Обработчики ДИАЛОГА ---
+
+        def _on_dlg_engine_change(eng_val: str, curr_map: dict[str, str], script_txt: str) -> tuple[Any, dict[str, str], str]:
+            v_choices = _voice_choices(svc, eng_val)
+            try:
+                chars = extract_characters(script_txt)
+                new_map = dlg.default_character_voice_map(chars, engine=eng_val, existing_map=curr_map)
+            except Exception:
+                new_map = {}
+            return (
+                gr.update(choices=v_choices, value=v_choices[0][1] if v_choices else None),
+                new_map,
+                _format_char_map_summary(svc, new_map),
+            )
+
+        dlg_engine.change(
+            _on_dlg_engine_change,
+            inputs=[dlg_engine, dlg_char_map_state, dlg_script],
+            outputs=[dlg_char_voice, dlg_char_map_state, dlg_char_summary],
+        )
+
+        def _on_dlg_parse(script_txt: str, eng_val: str, curr_map: dict[str, str]) -> tuple[dict[str, str], Any, Any, str, str]:
+            try:
+                parsed = parse_dialogue_script(script_txt)
+                chars = extract_characters(parsed)
+                updated_map = dlg.default_character_voice_map(chars, engine=eng_val, existing_map=curr_map)
+                first_char = chars[0] if chars else None
+                first_voice = updated_map.get(first_char, None) if first_char else None
+                v_choices = _voice_choices(svc, eng_val)
+                return (
+                    updated_map,
+                    gr.update(choices=[(c, c) for c in chars], value=first_char),
+                    gr.update(choices=v_choices, value=first_voice),
+                    _format_char_map_summary(svc, updated_map),
+                    _status_html(f"Сценарий разобран: реплик {len(parsed)}, персонажей {len(chars)}."),
+                )
+            except Exception as exc:
+                return curr_map, gr.update(), gr.update(), _format_char_map_summary(svc, curr_map), _status_html(str(exc), is_error=True)
+
+        btn_dlg_parse.click(
+            _on_dlg_parse,
+            inputs=[dlg_script, dlg_engine, dlg_char_map_state],
+            outputs=[dlg_char_map_state, dlg_char_select, dlg_char_voice, dlg_char_summary, dlg_status],
+        )
+
+        def _on_dlg_char_pick(char_name: str | None, curr_map: dict[str, str]) -> Any:
+            if not char_name or char_name not in curr_map:
+                return gr.update()
+            return gr.update(value=curr_map[char_name])
+
+        dlg_char_select.change(
+            _on_dlg_char_pick,
+            inputs=[dlg_char_select, dlg_char_map_state],
+            outputs=[dlg_char_voice],
+        )
+
+        def _on_dlg_assign_voice(char_name: str | None, voice_id: str | None, curr_map: dict[str, str]) -> tuple[dict[str, str], str, str]:
+            if not char_name or not voice_id:
+                return curr_map, _format_char_map_summary(svc, curr_map), _status_html("Выберите персонажа и голос.", is_error=True)
+            new_map = dict(curr_map)
+            new_map[char_name] = voice_id
+            return (
+                new_map,
+                _format_char_map_summary(svc, new_map),
+                _status_html(f"Голос закреплён за персонажем «{char_name}»."),
+            )
+
+        btn_dlg_assign_voice.click(
+            _on_dlg_assign_voice,
+            inputs=[dlg_char_select, dlg_char_voice, dlg_char_map_state],
+            outputs=[dlg_char_map_state, dlg_char_summary, dlg_status],
+        )
+
+        def _pack_project_ui_state(proj: DialogueProject, status_msg: str, line_idx: int = 0) -> tuple[Any, ...]:
+            line_choices = _format_dialogue_line_choices(proj)
+            safe_idx = min(max(0, line_idx), len(proj.lines) - 1) if proj.lines else 0
+            ln = proj.lines[safe_idx] if proj.lines else None
+
+            p1, p2, p3, p4, sel_take = _unpack_take_players(ln.takes if ln else None)
+            wav_f = proj.master_wav_path if (proj.master_wav_path and Path(proj.master_wav_path).exists()) else None
+            mp3_f = proj.master_mp3_path if (proj.master_mp3_path and Path(proj.master_mp3_path).exists()) else None
+            srt_f = proj.srt_path if (proj.srt_path and Path(proj.srt_path).exists()) else None
+            zip_f = proj.zip_path if (proj.zip_path and Path(proj.zip_path).exists()) else None
+
+            return (
+                proj.project_id,
+                proj.character_voices,
+                _format_char_map_summary(svc, proj.character_voices),
+                _status_html(status_msg),
+                wav_f,
+                wav_f,
+                mp3_f,
+                srt_f,
+                zip_f,
+                gr.update(choices=line_choices, value=safe_idx if proj.lines else None),
+                ln.raw_replica if ln else "",
+                ln.emotion if ln else "calm",
+                _format_takes_diagnostics(ln.takes if ln else None),
+                p1,
+                p2,
+                p3,
+                p4,
+                sel_take,
+                _format_telemetry_html(svc),
+                gr.update(choices=_format_project_options(dlg), value=proj.project_id),
+                gr.update(choices=_format_history_options(svc)),
+            )
+
+        def _on_dlg_synthesize(
+            curr_proj_id: str,
+            title_val: str,
+            script_txt: str,
+            eng_val: str,
+            qual_val: str,
+            char_map: dict[str, str],
+            lang_val: str,
+            pause_val: int,
+            speed_val: float,
+            stab_val: float,
+            expr_val: float,
+            mp3_val: bool,
+            progress: Any = gr.Progress(),
+        ) -> tuple[Any, ...]:
+            try:
+                proj = dlg.prepare_project(
+                    script_text=script_txt,
+                    title=title_val,
+                    project_id=curr_proj_id or None,
+                    character_voices=char_map,
+                    engine=eng_val,
+                    language=lang_val,
+                    quality_mode=qual_val,
+                    pause_between_lines_ms=int(pause_val),
+                    speed=float(speed_val),
+                    stability=float(stab_val),
+                    expressiveness=float(expr_val),
+                )
+                proj = dlg.synthesize_project(
+                    proj.project_id,
+                    only_pending=True,
+                    export_mp3=bool(mp3_val),
+                    progress_cb=lambda frac, desc: progress(frac, desc=desc),
+                )
+                msg = (
+                    f"Диалог «{proj.title}» сведён: {proj.master_duration_sec:.1f} сек | "
+                    f"{proj.master_lufs:.1f} LUFS | Реплик: {len(proj.lines)} | "
+                    f"Экспорт WAV, SRT, ZIP готов."
+                )
+                return _pack_project_ui_state(proj, msg, line_idx=0)
+            except Exception as exc:
+                return (
+                    curr_proj_id,
+                    char_map,
+                    _format_char_map_summary(svc, char_map),
+                    _status_html(f"Ошибка синтеза диалога: {exc}", is_error=True),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    gr.update(),
+                    "",
+                    "calm",
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    1,
+                    _format_telemetry_html(svc),
+                    gr.update(),
+                    gr.update(),
+                )
+
+        _dlg_common_outputs = [
+            dlg_project_id_state,
+            dlg_char_map_state,
+            dlg_char_summary,
+            dlg_status,
+            dlg_master_audio,
+            dlg_file_wav,
+            dlg_file_mp3,
+            dlg_file_srt,
+            dlg_file_zip,
+            dlg_line_picker,
+            dlg_line_text_edit,
+            dlg_line_emotion_edit,
+            dlg_line_takes_info,
+            dlg_take_p1,
+            dlg_take_p2,
+            dlg_take_p3,
+            dlg_take_p4,
+            dlg_take_pick_radio,
+            telemetry_box,
+            dlg_saved_projects,
+            hist_dropdown,
+        ]
+
+        btn_dlg_synth.click(
+            _on_dlg_synthesize,
+            inputs=[
+                dlg_project_id_state,
+                dlg_title,
+                dlg_script,
+                dlg_engine,
+                dlg_quality,
+                dlg_char_map_state,
+                dlg_lang,
+                dlg_pause_ms,
+                dlg_speed,
+                dlg_stability,
+                dlg_expressiveness,
+                dlg_export_mp3,
+            ],
+            outputs=_dlg_common_outputs,
+        )
+
+        def _on_dlg_line_select(proj_id: str, line_idx: int | None) -> tuple[str, str, str, str | None, str | None, str | None, str | None, int]:
+            if not proj_id or line_idx is None:
+                return "", "calm", "", None, None, None, None, 1
+            try:
+                proj = dlg.projects.load(proj_id)
+                ln = proj.lines[int(line_idx)]
+                p1, p2, p3, p4, sel_num = _unpack_take_players(ln.takes)
+                return (
+                    ln.raw_replica,
+                    ln.emotion,
+                    _format_takes_diagnostics(ln.takes),
+                    p1,
+                    p2,
+                    p3,
+                    p4,
+                    sel_num,
+                )
+            except Exception as exc:
+                return "", "calm", f"Ошибка чтения реплики: {exc}", None, None, None, None, 1
+
+        dlg_line_picker.change(
+            _on_dlg_line_select,
+            inputs=[dlg_project_id_state, dlg_line_picker],
+            outputs=[
+                dlg_line_text_edit,
+                dlg_line_emotion_edit,
+                dlg_line_takes_info,
+                dlg_take_p1,
+                dlg_take_p2,
+                dlg_take_p3,
+                dlg_take_p4,
+                dlg_take_pick_radio,
+            ],
+        )
+
+        def _on_dlg_regen_one(
+            proj_id: str,
+            line_idx: int | None,
+            new_txt: str,
+            new_emo: str,
+            regen_mode: str,
+            mp3_val: bool,
+            progress: Any = gr.Progress(),
+        ) -> tuple[Any, ...]:
+            try:
+                if not proj_id or line_idx is None:
+                    raise ValueError("Сначала создайте диалог и выберите реплику.")
+                idx = int(line_idx)
+                proj = dlg.regenerate_line(
+                    proj_id,
+                    idx,
+                    new_replica_text=new_txt,
+                    new_emotion=new_emo,
+                    quality_mode=regen_mode,
+                    export_mp3=bool(mp3_val),
+                    progress_cb=lambda frac, desc: progress(frac, desc=desc),
+                )
+                msg = f"Реплика №{idx + 1} ({proj.lines[idx].speaker}) перегенерирована, мастер и SRT обновлены."
+                return _pack_project_ui_state(proj, msg, line_idx=idx)
+            except Exception as exc:
+                return (
+                    proj_id,
+                    {},
+                    "",
+                    _status_html(f"Ошибка перегенерации: {exc}", is_error=True),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    new_txt,
+                    new_emo,
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    1,
+                    _format_telemetry_html(svc),
+                    gr.update(),
+                    gr.update(),
+                )
+
+        btn_dlg_regen_one.click(
+            _on_dlg_regen_one,
+            inputs=[
+                dlg_project_id_state,
+                dlg_line_picker,
+                dlg_line_text_edit,
+                dlg_line_emotion_edit,
+                dlg_line_regen_mode,
+                dlg_export_mp3,
+            ],
+            outputs=_dlg_common_outputs,
+        )
+
+        def _on_dlg_apply_take(
+            proj_id: str,
+            line_idx: int | None,
+            take_num: int,
+            mp3_val: bool,
+        ) -> tuple[Any, ...]:
+            try:
+                if not proj_id or line_idx is None:
+                    raise ValueError("Выберите проект и реплику.")
+                idx = int(line_idx)
+                proj = dlg.select_line_take(
+                    proj_id,
+                    idx,
+                    int(take_num),
+                    export_mp3=bool(mp3_val),
+                )
+                msg = f"Для реплики №{idx + 1} активирован дубль №{take_num}. Мастер, SRT и ZIP пересобраны."
+                return _pack_project_ui_state(proj, msg, line_idx=idx)
+            except Exception as exc:
+                return (
+                    proj_id,
+                    {},
+                    "",
+                    _status_html(str(exc), is_error=True),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    take_num,
+                    _format_telemetry_html(svc),
+                    gr.update(),
+                    gr.update(),
+                )
+
+        btn_dlg_apply_take.click(
+            _on_dlg_apply_take,
+            inputs=[dlg_project_id_state, dlg_line_picker, dlg_take_pick_radio, dlg_export_mp3],
+            outputs=_dlg_common_outputs,
+        )
+
+        def _on_dlg_load_proj(picked_pid: str | None) -> tuple[Any, ...]:
+            if not picked_pid:
+                raise ValueError("Выберите проект из списка.")
+            proj = dlg.projects.load(picked_pid)
+            chars = list(proj.character_voices.keys())
+            msg = f"Загружен проект «{proj.title}» ({proj.completed_lines_count}/{len(proj.lines)} реплик готово)."
+            base = _pack_project_ui_state(proj, msg, line_idx=0)
+            return (
+                proj.title,
+                proj.script_text,
+                proj.engine,
+                proj.quality_mode,
+                gr.update(choices=[(c, c) for c in chars], value=chars[0] if chars else None),
+                *base,
+            )
+
+        btn_dlg_load_proj.click(
+            _on_dlg_load_proj,
+            inputs=[dlg_saved_projects],
+            outputs=[
+                dlg_title,
+                dlg_script,
+                dlg_engine,
+                dlg_quality,
+                dlg_char_select,
+                *_dlg_common_outputs,
+            ],
+        )
+
+        btn_dlg_refresh_projs.click(
+            lambda: gr.update(choices=_format_project_options(dlg)),
+            outputs=[dlg_saved_projects],
+        )
+
+        # --- Обработчики ГОЛОСОВ и ЭМОЦИЙ ---
+
+        def _describe_voice_emotions(voice_id: str | None, slot: str) -> tuple[str, str | None]:
+            if not voice_id:
+                return "Сначала клонируйте или создайте голос персонажа.", None
+            try:
+                v = svc.voices.get_voice(voice_id)
+                filled = [
+                    f"{EMOTION_LABELS_RU.get(s, s)}: {'загружен' if (s in v.emotion_samples and Path(v.emotion_samples[s]).exists()) else 'нет'}"
+                    for s in SUPPORTED_EMOTION_SLOTS
+                ]
+                preview_p = v.emotion_samples.get(slot)
+                if preview_p and not Path(preview_p).exists():
+                    preview_p = None
+                return " | ".join(filled), preview_p
+            except Exception as exc:
+                return str(exc), None
+
+        emo_voice_dropdown.change(
+            _describe_voice_emotions,
+            inputs=[emo_voice_dropdown, emo_slot_dropdown],
+            outputs=[emo_slots_summary, emo_slot_preview],
+        )
+        emo_slot_dropdown.change(
+            _describe_voice_emotions,
+            inputs=[emo_voice_dropdown, emo_slot_dropdown],
+            outputs=[emo_slots_summary, emo_slot_preview],
+        )
+
+        def _on_emo_save(
+            voice_val: str | None,
+            slot_val: str,
+            audio_p: str | None,
+            ref_txt: str,
+            consent_val: bool,
+        ) -> tuple[str, str, str | None, Any]:
+            try:
+                if not voice_val:
+                    raise ValueError("Выберите пользовательский голос персонажа.")
+                if not audio_p:
+                    raise ValueError("Загрузите или запишите образец выбранной эмоции (3–30 сек).")
+                profile = svc.voices.set_emotion_sample(
+                    voice_val,
+                    slot_val,
+                    audio_p,
+                    reference_text=ref_txt,
+                    consent_confirmed=bool(consent_val),
+                    denoise=True,
+                )
+                summary, prev_p = _describe_voice_emotions(profile.voice_id, slot_val)
+                emo_ru = EMOTION_LABELS_RU.get(slot_val, slot_val)
+                return (
+                    _status_html(
+                        f"Эмоция «{emo_ru}» сохранена для «{profile.name}». "
+                        f"Тег [{emo_ru.lower()}] автоматически включит этот образец и не будет прочитан вслух."
+                    ),
+                    summary,
+                    prev_p,
+                    gr.update(choices=_custom_voice_choices(svc), value=profile.voice_id),
+                )
+            except Exception as exc:
+                summary, prev_p = _describe_voice_emotions(voice_val, slot_val)
+                return _status_html(str(exc), is_error=True), summary, prev_p, gr.update()
+
+        btn_emo_save.click(
+            _on_emo_save,
+            inputs=[emo_voice_dropdown, emo_slot_dropdown, emo_audio_in, emo_ref_text, emo_consent],
+            outputs=[emo_status, emo_slots_summary, emo_slot_preview, emo_voice_dropdown],
+        )
+
         def _on_clone_save(
             name_val: str,
             lang_val: str,
@@ -564,7 +1388,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             denoise_val: bool,
             consent_val: bool,
             curr_engine: str,
-        ) -> tuple[str, str | None, Any, Any, str]:
+        ) -> tuple[str, str | None, Any, Any, Any, Any, str]:
             try:
                 if not audio_path:
                     raise ValueError("Загрузите или запишите образец голоса длительностью 5–30 секунд.")
@@ -582,11 +1406,15 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     f"Длительность эталона: {report.cleaned_duration_sec:.1f} сек{trim_note}, "
                     f"снижение шума: {report.noise_reduction_db:.1f} дБ."
                 )
+                eng_choices = _voice_choices(svc, curr_engine)
+                custom_c = _custom_voice_choices(svc)
                 return (
                     _status_html(msg),
                     str(report.cleaned_path),
-                    gr.update(choices=_voice_choices(svc, curr_engine), value=profile.voice_id),
+                    gr.update(choices=eng_choices, value=profile.voice_id),
                     gr.update(choices=_voice_choices(svc, None), value=profile.voice_id),
+                    gr.update(choices=custom_c, value=profile.voice_id),
+                    gr.update(choices=eng_choices),
                     _format_telemetry_html(svc),
                 )
             except ConsentRequiredError as exc:
@@ -595,12 +1423,16 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     None,
                     gr.update(),
                     gr.update(),
+                    gr.update(),
+                    gr.update(),
                     _format_telemetry_html(svc),
                 )
             except Exception as exc:
                 return (
                     _status_html(f"Не удалось клонировать голос: {exc}", is_error=True),
                     None,
+                    gr.update(),
+                    gr.update(),
                     gr.update(),
                     gr.update(),
                     _format_telemetry_html(svc),
@@ -617,7 +1449,15 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 clone_consent,
                 tts_engine,
             ],
-            outputs=[clone_status, clone_cleaned_preview, tts_voice, lib_dropdown, telemetry_box],
+            outputs=[
+                clone_status,
+                clone_cleaned_preview,
+                tts_voice,
+                lib_dropdown,
+                emo_voice_dropdown,
+                dlg_char_voice,
+                telemetry_box,
+            ],
         )
 
         def _on_design_run(
@@ -670,7 +1510,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             save_name_val: str,
             lang_val: str,
             curr_engine: str,
-        ) -> tuple[str, Any, Any, Any]:
+        ) -> tuple[str, Any, Any, Any, Any, Any]:
             try:
                 if not cands:
                     raise ValueError("Сначала сгенерируйте 3 варианта голоса.")
@@ -681,12 +1521,16 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     candidate=chosen,
                     language=lang_val,
                 )
+                eng_c = _voice_choices(svc, curr_engine)
+                custom_c = _custom_voice_choices(svc)
                 return (
                     _status_html(
                         f"Вариант {chosen.variant_index} сохранён в библиотеку как «{profile.name}»."
                     ),
-                    gr.update(choices=_voice_choices(svc, curr_engine), value=profile.voice_id),
+                    gr.update(choices=eng_c, value=profile.voice_id),
                     gr.update(choices=_voice_choices(svc, None), value=profile.voice_id),
+                    gr.update(choices=custom_c, value=profile.voice_id),
+                    gr.update(choices=eng_c),
                     gr.update(choices=_format_history_options(svc)),
                 )
             except Exception as exc:
@@ -695,12 +1539,21 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     gr.update(),
                     gr.update(),
                     gr.update(),
+                    gr.update(),
+                    gr.update(),
                 )
 
         btn_design_save.click(
             _on_design_save,
             inputs=[design_candidates_state, design_pick, design_save_name, design_lang, tts_engine],
-            outputs=[design_status, tts_voice, lib_dropdown, hist_dropdown],
+            outputs=[
+                design_status,
+                tts_voice,
+                lib_dropdown,
+                emo_voice_dropdown,
+                dlg_char_voice,
+                hist_dropdown,
+            ],
         )
 
         def _on_lib_inspect(voice_val: str | None) -> tuple[str, str | None]:
@@ -708,9 +1561,10 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 return "", None
             try:
                 v = svc.voices.get_voice(voice_val)
+                emos = ", ".join(EMOTION_LABELS_RU.get(k, k) for k in v.emotion_samples) or "базовый"
                 info = (
                     f"Имя: {v.name}\n"
-                    f"Источник: {v.source} | Язык: {v.language_hint}\n"
+                    f"Источник: {v.source} | Язык: {v.language_hint} | Эмоции: {emos}\n"
                     f"Описание: {v.description}"
                 )
                 ref = v.reference_wav if v.has_reference_audio else None
@@ -720,41 +1574,49 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
 
         lib_dropdown.change(_on_lib_inspect, inputs=[lib_dropdown], outputs=[lib_info, lib_ref_player])
 
-        def _on_lib_refresh(curr_engine: str) -> tuple[Any, Any, str]:
+        def _on_lib_refresh(curr_engine: str) -> tuple[Any, Any, Any, Any, str]:
             all_c = _voice_choices(svc, None)
             eng_c = _voice_choices(svc, curr_engine)
+            custom_c = _custom_voice_choices(svc)
             return (
                 gr.update(choices=all_c, value=all_c[0][1] if all_c else None),
                 gr.update(choices=eng_c, value=eng_c[0][1] if eng_c else None),
+                gr.update(choices=custom_c, value=custom_c[0][1] if custom_c else None),
+                gr.update(choices=eng_c),
                 _status_html(f"Список обновлён: всего голосов {len(all_c)}."),
             )
 
         btn_lib_refresh.click(
             _on_lib_refresh,
             inputs=[tts_engine],
-            outputs=[lib_dropdown, tts_voice, lib_status],
+            outputs=[lib_dropdown, tts_voice, emo_voice_dropdown, dlg_char_voice, lib_status],
         )
 
-        def _on_lib_delete(voice_val: str | None, curr_engine: str) -> tuple[Any, Any, str]:
+        def _on_lib_delete(voice_val: str | None, curr_engine: str) -> tuple[Any, Any, Any, Any, str]:
             try:
                 if not voice_val:
                     raise ValueError("Выберите голос для удаления.")
                 svc.voices.delete_voice(voice_val)
                 all_c = _voice_choices(svc, None)
                 eng_c = _voice_choices(svc, curr_engine)
+                custom_c = _custom_voice_choices(svc)
                 return (
                     gr.update(choices=all_c, value=all_c[0][1] if all_c else None),
                     gr.update(choices=eng_c, value=eng_c[0][1] if eng_c else None),
+                    gr.update(choices=custom_c, value=custom_c[0][1] if custom_c else None),
+                    gr.update(choices=eng_c),
                     _status_html("Пользовательский голос удалён с диска."),
                 )
             except Exception as exc:
-                return gr.update(), gr.update(), _status_html(str(exc), is_error=True)
+                return gr.update(), gr.update(), gr.update(), gr.update(), _status_html(str(exc), is_error=True)
 
         btn_lib_delete.click(
             _on_lib_delete,
             inputs=[lib_dropdown, tts_engine],
-            outputs=[lib_dropdown, tts_voice, lib_status],
+            outputs=[lib_dropdown, tts_voice, emo_voice_dropdown, dlg_char_voice, lib_status],
         )
+
+        # --- Обработчики ИНСТРУМЕНТОВ и ИСТОРИИ ---
 
         def _on_dict_save(raw_rules: str) -> str:
             try:

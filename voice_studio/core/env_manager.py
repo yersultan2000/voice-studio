@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import site
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -63,12 +64,58 @@ ENV_SPECS: dict[str, IsolatedEnvSpec] = {
             "einops>=0.7.0",
             "importlib_metadata>=7.0.0",
         ),
-        # V3 доступен в master-ветке официального репозитория Resemble AI;
-        # если GitHub недоступен, используем PyPI-колесо chatterbox-tts==0.1.7.
         no_deps_packages=("git+https://github.com/resemble-ai/chatterbox.git",),
         fallback_no_deps_packages=("chatterbox-tts==0.1.7",),
     ),
+    "whisper": IsolatedEnvSpec(
+        name="whisper",
+        title="faster-whisper (CTranslate2 ASR)",
+        probe_module="faster_whisper",
+        deps_packages=(
+            "ctranslate2>=4.0.0,<5.0.0",
+            "huggingface_hub>=0.26.0",
+            "tokenizers>=0.20.0,<1.0.0",
+            "onnxruntime>=1.18.0,<2.0.0",
+            "av>=12.0.0",
+            "tqdm>=4.65.0",
+        ),
+        no_deps_packages=("faster-whisper==1.2.1",),
+    ),
+    "speaker_sim": IsolatedEnvSpec(
+        name="speaker_sim",
+        title="SpeechBrain ECAPA-TDNN (сходство голоса, Apache-2.0)",
+        probe_module="speechbrain",
+        deps_packages=(
+            "hyperpyyaml>=1.2.0",
+            "ruamel.yaml>=0.17.28",
+            "joblib>=1.3.0",
+            "sentencepiece>=0.2.0",
+            "huggingface_hub>=0.26.0",
+            "soundfile>=0.12.1",
+            "tqdm>=4.65.0",
+        ),
+        no_deps_packages=("speechbrain==1.1.2",),
+    ),
 }
+
+
+def _discover_cuda_library_dirs() -> list[str]:
+    """Находит системные пути к libcudnn/libcublas внутри PyTorch/NVIDIA wheel-пакетов Colab."""
+    found: list[str] = []
+    candidates: list[Path] = []
+    for sp in site.getsitepackages():
+        base = Path(sp)
+        candidates.append(base / "torch" / "lib")
+        nvidia_dir = base / "nvidia"
+        if nvidia_dir.exists():
+            for lib_dir in sorted(nvidia_dir.glob("*/lib")):
+                candidates.append(lib_dir)
+    for c in candidates:
+        if c.is_dir():
+            s = str(c)
+            if s not in found:
+                found.append(s)
+    return found
 
 
 class IsolatedEnvManager:
@@ -98,6 +145,12 @@ class IsolatedEnvManager:
         env["PYTHONNOUSERSITE"] = "1"
         env["TORCHDYNAMO_DISABLE"] = "1"
         env.setdefault("HF_HOME", str(self.config.cache_dir / "huggingface"))
+
+        cuda_libs = _discover_cuda_library_dirs()
+        if cuda_libs:
+            existing_ld = env.get("LD_LIBRARY_PATH", "")
+            ld_parts = cuda_libs + ([existing_ld] if existing_ld else [])
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(ld_parts)
         return env
 
     def is_installed(self, env_name: str) -> bool:

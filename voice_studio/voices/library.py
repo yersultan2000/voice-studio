@@ -19,6 +19,45 @@ class ConsentRequiredError(PermissionError):
 
 SUPPORTED_EMOTION_SLOTS = ("calm", "angry", "sad", "happy", "whisper")
 
+EMOTION_LABELS_RU: dict[str, str] = {
+    "calm": "Спокойный",
+    "angry": "Злой",
+    "sad": "Грустный",
+    "happy": "Радостный",
+    "whisper": "Шёпот",
+}
+
+EMOTION_PROSODY_RU: dict[str, tuple[str, float]] = {
+    "calm": ("Говори спокойно, ровно и естественно.", 0.35),
+    "angry": ("Говори резко, жёстко и сердито, с напряжённой злой интонацией.", 0.78),
+    "sad": ("Говори негромко, печально и задумчиво, с грустью в голосе.", 0.45),
+    "happy": ("Говори радостно, тепло и энергично, с улыбкой в голосе.", 0.75),
+    "whisper": ("Говори тихим отчётливым шёпотом близко к микрофону.", 0.25),
+}
+
+EMOTION_PROSODY_EN: dict[str, tuple[str, float]] = {
+    "calm": ("Speak calmly, steadily, and naturally.", 0.35),
+    "angry": ("Speak sharply, sternly, and angrily with tense intensity.", 0.78),
+    "sad": ("Speak softly, sadly, and reflectively with a melancholic tone.", 0.45),
+    "happy": ("Speak joyfully, warmly, and enthusiastically with a smile.", 0.75),
+    "whisper": ("Speak in a quiet, clear, intimate close-mic whisper.", 0.25),
+}
+
+
+def resolve_emotion_prosody(
+    emotion: str | None,
+    language: str,
+    base_style_instruct: str = "",
+    base_expressiveness: float = 0.50,
+) -> tuple[str, float]:
+    """Возвращает (style_instruct, expressiveness) с учётом тега эмоции реплики."""
+    if not emotion or emotion not in SUPPORTED_EMOTION_SLOTS:
+        return base_style_instruct, base_expressiveness
+    table = EMOTION_PROSODY_RU if language.lower().startswith("ru") else EMOTION_PROSODY_EN
+    emo_inst, emo_expr = table[emotion]
+    combined_inst = f"{emo_inst} {base_style_instruct}".strip() if base_style_instruct.strip() else emo_inst
+    return combined_inst, emo_expr
+
 
 @dataclass
 class VoiceProfile:
@@ -34,6 +73,7 @@ class VoiceProfile:
     consent_confirmed: bool = False
     created_at: str = ""
     emotion_samples: dict[str, str] = field(default_factory=dict)
+    emotion_texts: dict[str, str] = field(default_factory=dict)
 
     @property
     def supports_qwen_custom(self) -> bool:
@@ -53,6 +93,15 @@ class VoiceProfile:
         if self.has_reference_audio:
             return self.reference_wav
         return None
+
+    def resolve_reference_text_for_emotion(self, emotion: str | None) -> str:
+        if emotion and emotion in self.emotion_samples:
+            emo_path = self.emotion_samples[emotion]
+            if emo_path and Path(emo_path).exists():
+                # Если для конкретного эмоционального образца задан свой текст — берём его;
+                # если загружен отдельный файл без текста — возвращаем "", чтобы Qwen Base включил x_vector_only_mode
+                return self.emotion_texts.get(emotion, "")
+        return self.reference_text
 
 
 # Собственные студийные профили поверх открытых тембров Qwen3-TTS CustomVoice и Chatterbox V3
@@ -260,9 +309,16 @@ class VoiceLibrary:
         emotion: str,
         sample_audio_path: str | Path,
         *,
+        reference_text: str = "",
+        consent_confirmed: bool = True,
         denoise: bool = True,
     ) -> VoiceProfile:
         """Привязывает эмоциональный образец (спокойный, злой, грустный, радостный, шёпот) к персонажу."""
+        if not consent_confirmed:
+            raise ConsentRequiredError(
+                "Добавление голосового образца заблокировано: отметьте галочку "
+                "«Это мой голос или есть разрешение»."
+            )
         if emotion not in SUPPORTED_EMOTION_SLOTS:
             raise ValueError(
                 f"Неизвестная эмоция «{emotion}». Допустимы: {', '.join(SUPPORTED_EMOTION_SLOTS)}"
@@ -279,8 +335,13 @@ class VoiceLibrary:
             target_sr=self.config.default_sample_rate,
             denoise=denoise,
             auto_trim_over_30s=True,
+            min_seconds=3.0,
         )
         profile.emotion_samples[emotion] = str(emo_dst)
+        if reference_text.strip():
+            profile.emotion_texts[emotion] = reference_text.strip()
+        elif emotion == "calm" and profile.reference_text and "calm" not in profile.emotion_texts:
+            profile.emotion_texts["calm"] = profile.reference_text
         self._write_profile(profile)
         return profile
 

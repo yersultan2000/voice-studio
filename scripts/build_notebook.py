@@ -49,14 +49,14 @@ def _to_source_lines(code: str) -> list[str]:
 def build_notebook_dict() -> dict:
     bundle_b64 = build_embedded_bundle_b64()
 
-    md_intro = f"""# ДУБЛЬ — Открытая студия речевого монтажа (Этап 1)
+    md_intro = f"""# ДУБЛЬ — Открытая студия речевого монтажа (Этапы 1–2)
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)]({COLAB_BADGE_URL})
 
 **Как запустить с телефона:**
 1. В меню Google Colab проверьте, что выбран ускоритель **GPU T4** (`Среда выполнения -> Сменить среду выполнения -> T4 GPU`).
-2. Нажмите **«Выполнить все»** (`Run all`) и разрешите подключение **Google Диска** во всплывающем окне, чтобы голоса, словарь ударений и история сохранялись между перезапусками.
-3. Веса моделей (`Qwen3-TTS` и `Chatterbox Multilingual V3`) **не скачиваются заранее** — загрузка начнётся только при первом нажатии кнопки синтеза в нужном разделе.
+2. Нажмите **«Выполнить все»** (`Run all`) и разрешите подключение **Google Диска** во всплывающем окне, чтобы голоса, наборы эмоций, проекты диалогов, словарь ударений и история сохранялись между перезапусками.
+3. Веса моделей (`Qwen3-TTS`, `Chatterbox Multilingual V3`, `faster-whisper`, `ECAPA-TDNN`) **не скачиваются заранее** — загрузка начнётся только при первом нажатии кнопки синтеза в нужном разделе.
 """
 
     cell1_setup = f'''# @title 1. Подключение Google Диска и установка ядра студии
@@ -117,13 +117,13 @@ print(f"Студия готова. Хранилище: {{cfg.root_dir}} (Google 
 print(f"Устройство: {{gpu.device_name}} | Свободно VRAM: {{gpu.free_vram_gb:.1f}} / {{gpu.total_vram_gb:.1f}} ГБ")
 '''
 
-    cell2_verify = '''# @title 2. Проверка (Этап 1: реальный запуск функций -> работает / ошибка / причина)
-# Поставьте True, если хотите прямо в этой ячейке скачать веса (~9 ГБ) и прогнать GPU-синтез обеих моделей:
+    cell2_verify = '''# @title 2. Проверка (Этапы 1–2: реальный запуск функций -> работает / ошибка / причина)
+# Поставьте True, если хотите прямо в этой ячейке скачать веса и прогнать GPU-синтез в режиме «Максимум» (4 дубля + Whisper + ECAPA):
 RUN_GPU_SYNTHESIS_CHECK = False
 
-from voice_studio.verification import format_verification_report, run_stage1_verification
+from voice_studio.verification import format_verification_report, run_studio_verification
 
-items = run_stage1_verification(run_gpu_models=RUN_GPU_SYNTHESIS_CHECK)
+items = run_studio_verification(run_gpu_models=RUN_GPU_SYNTHESIS_CHECK)
 print(format_verification_report(items))
 '''
 
