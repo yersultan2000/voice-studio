@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test-logic-without-models:
+    name: Проверка логики и UI (без GPU-моделей)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install system audio libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsndfile1 ffmpeg
+
+      - name: Install package with UI and test dependencies (no model weights)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[ui,dev]"
+
+      - name: Verify embedded notebook bundle is in sync with source
+        run: |
+          python scripts/build_notebook.py
+          git diff --exit-code voice_studio.ipynb
+
+      - name: Run unit tests and Stage 1 verification cell logic
+        run: |
+          pytest -v
+          python -m voice_studio.verification

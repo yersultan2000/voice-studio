@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.venv/
+venv/
+.voice_studio_dubl/
+voice_studio_cache/
+voice_studio_envs/
+*.tmp

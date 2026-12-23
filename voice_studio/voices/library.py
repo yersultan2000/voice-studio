@@ -1,0 +1,331 @@
+"""Управление библиотекой голосов в Google Drive, проверка согласия на клонирование и слоты эмоций."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from voice_studio.audio.denoise import CloneSampleReport, prepare_clone_reference
+from voice_studio.config import StudioConfig
+
+
+class ConsentRequiredError(PermissionError):
+    """Выбрасывается при попытке клонировать голос без подтверждения прав."""
+
+
+SUPPORTED_EMOTION_SLOTS = ("calm", "angry", "sad", "happy", "whisper")
+
+
+@dataclass
+class VoiceProfile:
+    voice_id: str
+    name: str
+    source: str  # "builtin_qwen" | "builtin_chatterbox" | "designed" | "cloned"
+    description: str
+    language_hint: str = "ru"
+    qwen_speaker_id: str | None = None
+    reference_wav: str | None = None
+    reference_text: str = ""
+    design_prompt: str = ""
+    consent_confirmed: bool = False
+    created_at: str = ""
+    emotion_samples: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def supports_qwen_custom(self) -> bool:
+        return self.source == "builtin_qwen" and bool(self.qwen_speaker_id)
+
+    @property
+    def has_reference_audio(self) -> bool:
+        return bool(self.reference_wav and Path(self.reference_wav).exists())
+
+    def resolve_reference_for_emotion(self, emotion: str | None) -> str | None:
+        if emotion and emotion in self.emotion_samples:
+            emo_path = self.emotion_samples[emotion]
+            if emo_path and Path(emo_path).exists():
+                return emo_path
+        if "calm" in self.emotion_samples and Path(self.emotion_samples["calm"]).exists():
+            return self.emotion_samples["calm"]
+        if self.has_reference_audio:
+            return self.reference_wav
+        return None
+
+
+# Собственные студийные профили поверх открытых тембров Qwen3-TTS CustomVoice и Chatterbox V3
+# (без каких-либо названий, логотипов или голосов сторонних коммерческих сервисов).
+BUILTIN_VOICES: tuple[VoiceProfile, ...] = (
+    VoiceProfile(
+        voice_id="builtin_ryan",
+        name="Артём — Диктор (баритон)",
+        source="builtin_qwen",
+        description="Плотный ритмичный мужской голос для закадровой озвучки и обзоров.",
+        language_hint="ru",
+        qwen_speaker_id="Ryan",
+    ),
+    VoiceProfile(
+        voice_id="builtin_aiden",
+        name="Максим — Ведущий (тенор)",
+        source="builtin_qwen",
+        description="Ясный открытый мужской тембр среднего регистра для подкастов и уроков.",
+        language_hint="ru",
+        qwen_speaker_id="Aiden",
+    ),
+    VoiceProfile(
+        voice_id="builtin_serena",
+        name="Елена — Рассказчик (мягкий)",
+        source="builtin_qwen",
+        description="Тёплый спокойный женский голос для аудиокниг, документалистики и эссе.",
+        language_hint="ru",
+        qwen_speaker_id="Serena",
+    ),
+    VoiceProfile(
+        voice_id="builtin_vivian",
+        name="Кира — Энергичный (женский)",
+        source="builtin_qwen",
+        description="Яркий выразительный молодой женский тембр для роликов и диалогов.",
+        language_hint="ru",
+        qwen_speaker_id="Vivian",
+    ),
+    VoiceProfile(
+        voice_id="builtin_uncle_fu",
+        name="Виктор — Глубокий бас",
+        source="builtin_qwen",
+        description="Низкий выдержанный мужской тембр для трейлеров и характерных ролей.",
+        language_hint="ru",
+        qwen_speaker_id="Uncle_Fu",
+    ),
+    VoiceProfile(
+        voice_id="builtin_sohee",
+        name="София — Лирический (женский)",
+        source="builtin_qwen",
+        description="Эмоционально пластичный женский голос для художественных сцен.",
+        language_hint="ru",
+        qwen_speaker_id="Sohee",
+    ),
+    VoiceProfile(
+        voice_id="builtin_chatterbox_default",
+        name="Студийный базовый (Chatterbox V3)",
+        source="builtin_chatterbox",
+        description="Встроенный многоязычный референс Chatterbox Multilingual V3.",
+        language_hint="ru",
+    ),
+)
+
+
+class VoiceLibrary:
+    """Постоянная библиотека встроенных, созданных (Voice Design) и клонированных голосов."""
+
+    def __init__(self, config: StudioConfig) -> None:
+        self.config = config
+        self.voices_dir = self.config.voices_dir
+        self.voices_dir.mkdir(parents=True, exist_ok=True)
+
+    def list_voices(self, engine: str | None = None) -> list[VoiceProfile]:
+        voices: list[VoiceProfile] = list(BUILTIN_VOICES)
+        custom: list[VoiceProfile] = []
+        for meta_file in sorted(self.voices_dir.glob("*/profile.json")):
+            profile = self._read_profile(meta_file)
+            if profile is not None:
+                custom.append(profile)
+        custom.sort(key=lambda v: v.created_at, reverse=True)
+        all_voices = custom + voices
+
+        if engine is None:
+            return all_voices
+        if engine == "qwen_custom":
+            return [v for v in all_voices if v.supports_qwen_custom]
+        if engine == "qwen_base":
+            return [v for v in all_voices if v.has_reference_audio]
+        if engine == "chatterbox_v3":
+            return [
+                v for v in all_voices
+                if v.has_reference_audio or v.source == "builtin_chatterbox"
+            ]
+        return all_voices
+
+    def get_voice(self, voice_id: str) -> VoiceProfile:
+        for b in BUILTIN_VOICES:
+            if b.voice_id == voice_id:
+                return b
+        meta = self.voices_dir / voice_id / "profile.json"
+        profile = self._read_profile(meta)
+        if profile is None:
+            raise KeyError(f"Голос «{voice_id}» не найден в библиотеке.")
+        return profile
+
+    def add_cloned_voice(
+        self,
+        *,
+        name: str,
+        sample_audio_path: str | Path,
+        consent_confirmed: bool,
+        reference_text: str = "",
+        description: str = "",
+        language_hint: str = "ru",
+        denoise: bool = True,
+        auto_trim_over_30s: bool = True,
+    ) -> tuple[VoiceProfile, CloneSampleReport]:
+        """
+        Создаёт клонированный голос из образца 5–30 сек с обязательным подтверждением согласия
+        и автоочисткой фонового шума.
+        """
+        if not consent_confirmed:
+            raise ConsentRequiredError(
+                "Клонирование заблокировано: необходимо отметить галочку "
+                "«Это мой голос или есть разрешение»."
+            )
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Укажите название голоса для сохранения в библиотеку.")
+
+        self.config.require_disk_space()
+        voice_id = "clone_" + datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
+        v_dir = self.voices_dir / voice_id
+        v_dir.mkdir(parents=True, exist_ok=True)
+        ref_dst = v_dir / "reference.wav"
+
+        try:
+            report = prepare_clone_reference(
+                sample_audio_path,
+                ref_dst,
+                target_sr=self.config.default_sample_rate,
+                denoise=denoise,
+                auto_trim_over_30s=auto_trim_over_30s,
+            )
+            profile = VoiceProfile(
+                voice_id=voice_id,
+                name=clean_name,
+                source="cloned",
+                description=description.strip() or f"Клонированный голос ({report.cleaned_duration_sec:.1f} сек)",
+                language_hint=language_hint,
+                reference_wav=str(report.cleaned_path),
+                reference_text=reference_text.strip(),
+                consent_confirmed=True,
+                created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                emotion_samples={"calm": str(report.cleaned_path)},
+            )
+            self._write_profile(profile)
+            return profile, report
+        except Exception:
+            shutil.rmtree(v_dir, ignore_errors=True)
+            raise
+
+    def add_designed_voice(
+        self,
+        *,
+        name: str,
+        generated_wav_path: str | Path,
+        reference_text: str,
+        design_prompt: str,
+        language_hint: str = "ru",
+    ) -> VoiceProfile:
+        """Сохраняет выбранный пользователем вариант из Voice Design в библиотеку на Google Drive."""
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Укажите название созданного голоса.")
+        src = Path(generated_wav_path)
+        if not src.exists():
+            raise FileNotFoundError(f"Аудиофайл выбранного варианта не найден: {src}")
+
+        self.config.require_disk_space()
+        voice_id = "design_" + datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
+        v_dir = self.voices_dir / voice_id
+        v_dir.mkdir(parents=True, exist_ok=True)
+        ref_dst = v_dir / "reference.wav"
+        shutil.copy2(src, ref_dst)
+
+        profile = VoiceProfile(
+            voice_id=voice_id,
+            name=clean_name,
+            source="designed",
+            description=design_prompt.strip()[:160],
+            language_hint=language_hint,
+            reference_wav=str(ref_dst),
+            reference_text=reference_text.strip(),
+            design_prompt=design_prompt.strip(),
+            consent_confirmed=True,
+            created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            emotion_samples={"calm": str(ref_dst)},
+        )
+        self._write_profile(profile)
+        return profile
+
+    def set_emotion_sample(
+        self,
+        voice_id: str,
+        emotion: str,
+        sample_audio_path: str | Path,
+        *,
+        denoise: bool = True,
+    ) -> VoiceProfile:
+        """Привязывает эмоциональный образец (спокойный, злой, грустный, радостный, шёпот) к персонажу."""
+        if emotion not in SUPPORTED_EMOTION_SLOTS:
+            raise ValueError(
+                f"Неизвестная эмоция «{emotion}». Допустимы: {', '.join(SUPPORTED_EMOTION_SLOTS)}"
+            )
+        profile = self.get_voice(voice_id)
+        if profile.source.startswith("builtin_"):
+            raise ValueError("Эмоциональные образцы добавляются к пользовательским или клонированным голосам.")
+
+        v_dir = self.voices_dir / voice_id
+        emo_dst = v_dir / f"emotion_{emotion}.wav"
+        prepare_clone_reference(
+            sample_audio_path,
+            emo_dst,
+            target_sr=self.config.default_sample_rate,
+            denoise=denoise,
+            auto_trim_over_30s=True,
+        )
+        profile.emotion_samples[emotion] = str(emo_dst)
+        self._write_profile(profile)
+        return profile
+
+    def delete_voice(self, voice_id: str) -> bool:
+        if any(b.voice_id == voice_id for b in BUILTIN_VOICES):
+            raise ValueError("Встроенные студийные голоса нельзя удалить.")
+        v_dir = self.voices_dir / voice_id
+        if not v_dir.exists():
+            return False
+        shutil.rmtree(v_dir)
+        return True
+
+    def _write_profile(self, profile: VoiceProfile) -> None:
+        v_dir = self.voices_dir / profile.voice_id
+        v_dir.mkdir(parents=True, exist_ok=True)
+        meta = v_dir / "profile.json"
+        tmp = meta.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(asdict(profile), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        tmp.replace(meta)
+
+    @staticmethod
+    def _read_profile(meta_path: Path) -> VoiceProfile | None:
+        if not meta_path.exists():
+            return None
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            v_dir = meta_path.parent
+            ref_wav = data.get("reference_wav")
+            # Перепривязываем относительный путь, если папка Google Drive открыта в новой сессии
+            if ref_wav and not Path(ref_wav).exists():
+                candidate = v_dir / Path(ref_wav).name
+                if candidate.exists():
+                    data["reference_wav"] = str(candidate)
+            emo_map = data.get("emotion_samples") or {}
+            fixed_emo: dict[str, str] = {}
+            for emo_k, emo_p in emo_map.items():
+                if emo_p and not Path(emo_p).exists():
+                    cand_e = v_dir / Path(emo_p).name
+                    fixed_emo[emo_k] = str(cand_e) if cand_e.exists() else emo_p
+                else:
+                    fixed_emo[emo_k] = emo_p
+            data["emotion_samples"] = fixed_emo
+            return VoiceProfile(**data)
+        except Exception:
+            return None
