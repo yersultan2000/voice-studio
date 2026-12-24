@@ -2,15 +2,49 @@
 
 from __future__ import annotations
 
+import importlib.metadata
+import json
 import os
+import re
 import site
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from voice_studio.config import MODEL_DOWNLOAD_MIN_FREE_GB, StudioConfig
+
+# Пакеты CUDA-стека, которые уже есть в Colab. Их нельзя ставить в overlay: `pip --target` игнорирует
+# системные пакеты и скачал бы второй torch на несколько ГБ, собранный под другую версию CUDA.
+_HOST_CUDA_STACK_RE = re.compile(
+    r"^(torch|torchaudio|torchvision|triton|cuda[-_].*|nvidia[-_].*)$", re.IGNORECASE
+)
+_HOST_TORCH_PACKAGES = ("torch", "torchaudio", "torchvision")
+
+
+def host_torch_versions() -> dict[str, str]:
+    """Версии системного PyTorch без локального суффикса (`2.10.0+cu128` -> `2.10.0`)."""
+    found: dict[str, str] = {}
+    for name in _HOST_TORCH_PACKAGES:
+        try:
+            found[name] = importlib.metadata.version(name).split("+")[0]
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return found
+
+
+def pinned_requirements_without_cuda_stack(report: dict) -> list[str]:
+    """Превращает отчёт `pip --report` в точные версии, исключая системный CUDA-стек."""
+    pins: list[str] = []
+    for item in report.get("install", []):
+        meta = item["metadata"]
+        name = meta["name"]
+        if _HOST_CUDA_STACK_RE.match(name):
+            continue
+        pins.append(f"{name}=={meta['version']}")
+    return pins
 
 
 @dataclass(frozen=True)
@@ -47,12 +81,13 @@ ENV_SPECS: dict[str, IsolatedEnvSpec] = {
     "chatterbox": IsolatedEnvSpec(
         name="chatterbox",
         title="Chatterbox Multilingual V3 (transformers 5.2.0)",
-        probe_module="chatterbox",
+        probe_module="chatterbox.mtl_tts",
         deps_packages=(
             "transformers==5.2.0",
             "tokenizers>=0.21.0",
             "diffusers==0.29.0",
             "huggingface_hub>=0.28.0",
+            "librosa==0.11.0",
             "s3tokenizer>=0.1.7",
             "resemble-perth>=1.0.0",
             "conformer==0.3.2",
@@ -84,11 +119,12 @@ ENV_SPECS: dict[str, IsolatedEnvSpec] = {
     "speaker_sim": IsolatedEnvSpec(
         name="speaker_sim",
         title="SpeechBrain ECAPA-TDNN (сходство голоса, Apache-2.0)",
-        probe_module="speechbrain",
+        probe_module="speechbrain.inference.speaker",
         deps_packages=(
             "hyperpyyaml>=1.2.0",
             "ruamel.yaml>=0.17.28",
             "joblib>=1.3.0",
+            "requests>=2.31.0",
             "sentencepiece>=0.2.0",
             "huggingface_hub>=0.26.0",
             "soundfile>=0.12.1",
@@ -99,7 +135,7 @@ ENV_SPECS: dict[str, IsolatedEnvSpec] = {
     "openvoice": IsolatedEnvSpec(
         name="openvoice",
         title="OpenVoice V2 ToneColorConverter (MIT)",
-        probe_module="openvoice",
+        probe_module="openvoice.api",
         deps_packages=(
             "librosa>=0.10.2",
             "soundfile>=0.12.1",
@@ -117,8 +153,9 @@ ENV_SPECS: dict[str, IsolatedEnvSpec] = {
     "separator": IsolatedEnvSpec(
         name="separator",
         title="Mel-Band-RoFormer + Demucs v4 (изоляция голоса, MIT)",
-        probe_module="audio_separator",
+        probe_module="audio_separator.separator",
         deps_packages=(
+            "audioread>=3.0.1",
             "beartype>=0.18.5,<0.19.0",
             "diffq>=0.2.4",
             "einops>=0.7.0",
@@ -157,6 +194,52 @@ ENV_SPECS: dict[str, IsolatedEnvSpec] = {
             "tokenizers>=0.21.0",
             "safetensors>=0.4.5",
             "sentencepiece>=0.2.0",
+        ),
+    ),
+    "moss_sfx": IsolatedEnvSpec(
+        name="moss_sfx",
+        title="MOSS-SoundEffect v2.0 (звуковые эффекты, Apache-2.0)",
+        probe_module="moss_soundeffect_v2",
+        deps_packages=(
+            "numpy==1.26.4",
+            "transformers==4.57.1",
+            "diffusers==0.37.1",
+            "huggingface_hub>=0.34.0,<1.0.0",
+            "safetensors>=0.4.5",
+            "einops>=0.8.0",
+            "ftfy>=6.3.1",
+            "regex",
+            "pillow",
+            "tqdm>=4.65.0",
+            "soundfile>=0.12.1",
+            "descript-audiotools==0.7.2",
+        ),
+        no_deps_packages=(
+            "git+https://github.com/OpenMOSS/MOSS-TTS.git"
+            "@6d24d68d3cb785c9ce8b627e18e1ae83c162c7f0#subdirectory=moss_soundeffect_v2",
+        ),
+    ),
+    "ace_step": IsolatedEnvSpec(
+        name="ace_step",
+        title="ACE-Step 1.5 turbo (музыка, MIT)",
+        probe_module="acestep.handler",
+        deps_packages=(
+            "transformers>=4.51.0,<4.58.0",
+            "diffusers>=0.37.0,<0.38.0",
+            "huggingface_hub>=0.34.0,<1.0.0",
+            "accelerate>=1.12.0",
+            "vector-quantize-pytorch>=1.27.15",
+            "pytorch-wavelets>=1.3.0",
+            "pywavelets>=1.9.0",
+            "einops>=0.8.1",
+            "loguru>=0.7.3",
+            "safetensors>=0.4.5",
+            "soundfile>=0.13.1",
+            "tqdm>=4.65.0",
+        ),
+        no_deps_packages=(
+            "git+https://github.com/ace-step/ACE-Step-1.5.git"
+            "@2e59c9d00d62c86ddb3d3b779203a20663f001f7",
         ),
     ),
 }
@@ -219,18 +302,23 @@ class IsolatedEnvManager:
     def is_installed(self, env_name: str) -> bool:
         if env_name not in ENV_SPECS:
             raise KeyError(f"Неизвестное окружение: {env_name}")
-        if not self.marker_path(env_name).exists():
-            return False
-        spec = ENV_SPECS[env_name]
-        cmd = [sys.executable, "-c", f"import {spec.probe_module}"]
-        res = subprocess.run(
-            cmd,
-            env=self.build_subprocess_env(env_name),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        return res.returncode == 0
+        return self.marker_path(env_name).exists() and self._probe_error(env_name) is None
+
+    def _probe_error(self, env_name: str) -> str | None:
+        """Импортирует пакет в отдельном процессе; возвращает конец текста ошибки или None."""
+        cmd = [sys.executable, "-c", f"import {ENV_SPECS[env_name].probe_module}"]
+        try:
+            # Первый импорт torch на холодном диске Colab занимает десятки секунд
+            res = subprocess.run(
+                cmd,
+                env=self.build_subprocess_env(env_name),
+                capture_output=True,
+                text=True,
+                timeout=240,
+            )
+        except subprocess.TimeoutExpired:
+            return "импорт не завершился за 240 секунд"
+        return None if res.returncode == 0 else (res.stderr or "")[-600:]
 
     def ensure_installed(
         self,
@@ -255,7 +343,7 @@ class IsolatedEnvManager:
             progress_cb(f"Установка изолированного окружения {spec.title}...")
 
         if spec.deps_packages:
-            self._pip_install_target(target_dir, list(spec.deps_packages), no_deps=False)
+            self._install_with_dependencies(target_dir, list(spec.deps_packages))
 
         if spec.no_deps_packages:
             try:
@@ -271,14 +359,45 @@ class IsolatedEnvManager:
                     target_dir, list(spec.fallback_no_deps_packages), no_deps=True
                 )
 
-        self.marker_path(env_name).write_text("ok\n", encoding="utf-8")
-        if not self.is_installed(env_name):
-            self.marker_path(env_name).unlink(missing_ok=True)
+        probe_error = self._probe_error(env_name)
+        if probe_error is not None:
             raise RuntimeError(
                 f"Пакет {spec.probe_module} установлен, но не прошёл проверку импорта "
-                f"в изолированном окружении {env_name}."
+                f"в изолированном окружении {env_name}:\n{probe_error}"
             )
+        self.marker_path(env_name).write_text("ok\n", encoding="utf-8")
         return target_dir
+
+    def _install_with_dependencies(self, target_dir: Path, packages: list[str]) -> None:
+        """
+        Ставит пакеты с зависимостями, но переиспользует системный CUDA `torch` из Colab:
+        сначала pip только рассчитывает точные версии, затем они ставятся без CUDA-стека.
+        """
+        host_torch = host_torch_versions()
+        if "torch" not in host_torch:
+            self._pip_install_target(target_dir, packages, no_deps=False)
+            return
+
+        with tempfile.TemporaryDirectory(prefix="dubl_pip_") as tmp:
+            constraints = Path(tmp) / "constraints.txt"
+            constraints.write_text(
+                "".join(f"{n}=={v}\n" for n, v in host_torch.items()), encoding="utf-8"
+            )
+            report_path = Path(tmp) / "report.json"
+            cmd = [
+                sys.executable, "-m", "pip", "install", "--dry-run", "--quiet",
+                "--ignore-installed", "--report", str(report_path),
+                "--constraint", str(constraints), *packages,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+            if proc.returncode != 0:
+                tail = (proc.stderr or proc.stdout or "")[-1200:]
+                raise RuntimeError(f"Не удалось подобрать версии пакетов ({', '.join(packages)}):\n{tail}")
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+
+        self._pip_install_target(
+            target_dir, pinned_requirements_without_cuda_stack(report), no_deps=True
+        )
 
     @staticmethod
     def _pip_install_target(
@@ -304,7 +423,7 @@ class IsolatedEnvManager:
             cmd,
             capture_output=True,
             text=True,
-            timeout=600,
+            timeout=1800,
         )
         if proc.returncode != 0:
             tail = (proc.stderr or proc.stdout or "")[-1200:]

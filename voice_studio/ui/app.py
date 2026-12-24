@@ -15,8 +15,10 @@ from voice_studio.dialogue.project import DialogueProject
 from voice_studio.dubbing.project import DubbingProject
 from voice_studio.quality.take_selector import TakeCandidate
 from voice_studio.services.audio_tools_service import AudioToolsService
+from voice_studio.services.comparison_service import TIE, ComparisonService, Contender
 from voice_studio.services.dialogue_service import DialogueService
 from voice_studio.services.dubbing_service import DubbingService
+from voice_studio.services.sound_service import MAX_VARIANTS, SoundJobOutput, SoundService
 from voice_studio.services.tts_service import StudioTTSService
 from voice_studio.ui.theme import STUDIO_CSS
 from voice_studio.voices.library import (
@@ -54,6 +56,17 @@ LANGUAGE_CHOICES: list[tuple[str, str]] = [
     ("Автоопределение (RU / EN)", "auto"),
     ("Русский", "ru"),
     ("Английский", "en"),
+]
+
+VOCAL_LANGUAGE_CHOICES: list[tuple[str, str]] = [
+    ("Русский", "ru"),
+    ("Английский", "en"),
+]
+
+VOTE_CHOICES: list[tuple[str, str]] = [
+    ("Лучше A", "A"),
+    ("Лучше B", "B"),
+    ("Одинаково", TIE),
 ]
 
 QUALITY_MODE_CHOICES: list[tuple[str, str]] = [
@@ -225,6 +238,11 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
     dlg = DialogueService(svc)
     tools = AudioToolsService(svc)
     dub = DubbingService(svc)
+    snd = SoundService(svc)
+    cmp = ComparisonService(svc)
+    saved_engine = str(svc.preferences.load().get("default_engine", "qwen_custom"))
+    if saved_engine not in {value for _, value in ENGINE_CHOICES}:
+        saved_engine = "qwen_custom"
 
     blocks_kwargs: dict[str, Any] = {"title": "ДУБЛЬ — Студия речевого монтажа"}
     if "analytics_enabled" in inspect.signature(gr.Blocks.__init__).parameters:
@@ -241,6 +259,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
         stt_dialogue_script_state = gr.State("")
         dub_project_id_state = gr.State("")
         dub_spk_map_state = gr.State({})
+        cmp_id_state = gr.State("")
 
         gr.HTML(
             '<div class="dubl-header">'
@@ -255,10 +274,10 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             with gr.Tab("Озвучка"):
                 tts_engine = gr.Dropdown(
                     choices=ENGINE_CHOICES,
-                    value="qwen_custom",
+                    value=saved_engine,
                     label="Движок синтеза",
                 )
-                initial_voices = _voice_choices(svc, "qwen_custom")
+                initial_voices = _voice_choices(svc, saved_engine)
                 default_voice_val = initial_voices[0][1] if initial_voices else None
                 tts_voice = gr.Dropdown(
                     choices=initial_voices,
@@ -384,7 +403,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 )
                 dlg_engine = gr.Dropdown(
                     choices=ENGINE_CHOICES,
-                    value="qwen_custom",
+                    value=saved_engine,
                     label="Движок синтеза диалога",
                 )
                 dlg_quality = gr.Radio(
@@ -623,9 +642,10 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                         btn_design_save = gr.Button("Сохранить выбранный вариант", variant="secondary")
 
                     with gr.Tab("Библиотека"):
+                        library_voices = _voice_choices(svc, None)
                         lib_dropdown = gr.Dropdown(
-                            choices=_voice_choices(svc, None),
-                            value=default_voice_val,
+                            choices=library_voices,
+                            value=library_voices[0][1] if library_voices else None,
                             label="Голоса в библиотеке",
                         )
                         lib_info = gr.Textbox(
@@ -785,7 +805,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
 
                 dub_engine = gr.Dropdown(
                     choices=ENGINE_CHOICES,
-                    value="qwen_custom",
+                    value=saved_engine,
                     label="Движок синтеза дубляжа",
                 )
                 dub_quality = gr.Radio(
@@ -882,15 +902,143 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
 
             # 6. ЗВУКИ И МУЗЫКА (Этап 5)
             with gr.Tab("Звуки и музыка"):
+                with gr.Tabs():
+                    with gr.Tab("Звуковой эффект"):
+                        sfx_text = gr.Textbox(
+                            lines=3,
+                            label="Что должно звучать",
+                            placeholder="Например: тяжёлая деревянная дверь скрипит и захлопывается в пустом коридоре",
+                        )
+                        sfx_duration = gr.Slider(
+                            minimum=1,
+                            maximum=30,
+                            value=5,
+                            step=0.5,
+                            label="Длительность (сек)",
+                        )
+                        sfx_variants = gr.Slider(
+                            minimum=1,
+                            maximum=MAX_VARIANTS,
+                            value=2,
+                            step=1,
+                            label="Сколько вариантов создать",
+                        )
+                        with gr.Accordion("Качество и повторяемость", open=False):
+                            sfx_hq = gr.Checkbox(
+                                value=False,
+                                label="100 шагов вместо 50: чище, но вдвое дольше",
+                            )
+                            sfx_seed = gr.Number(
+                                value=0,
+                                precision=0,
+                                label="Зерно (0 — случайное; то же число повторит результат)",
+                            )
+                            sfx_mp3 = gr.Checkbox(value=True, label="Подготовить MP3")
+                        btn_sfx = gr.Button("Создать эффект", variant="primary")
+                        sfx_status = gr.HTML("")
+                        sfx_players = [
+                            gr.Audio(label=f"Вариант {i}", type="filepath", visible=False)
+                            for i in range(1, MAX_VARIANTS + 1)
+                        ]
+                        sfx_files = gr.File(label="Скачать MP3", file_count="multiple", visible=False)
+
+                    with gr.Tab("Музыка"):
+                        mus_text = gr.Textbox(
+                            lines=3,
+                            label="Какая нужна музыка",
+                            placeholder="Например: спокойный лоу-фай, мягкое пианино и приглушённые барабаны, вечер",
+                        )
+                        mus_duration = gr.Slider(
+                            minimum=10,
+                            maximum=240,
+                            value=60,
+                            step=5,
+                            label="Длительность (сек)",
+                        )
+                        mus_variants = gr.Slider(
+                            minimum=1,
+                            maximum=MAX_VARIANTS,
+                            value=2,
+                            step=1,
+                            label="Сколько вариантов создать",
+                        )
+                        with gr.Accordion("Песня со словами", open=False):
+                            mus_lyrics = gr.Textbox(
+                                lines=6,
+                                label="Текст песни (пусто — инструментал)",
+                                placeholder="[Verse]\nПервый куплет\n\n[Chorus]\nПрипев",
+                            )
+                            mus_vocal_lang = gr.Dropdown(
+                                choices=VOCAL_LANGUAGE_CHOICES,
+                                value="ru",
+                                label="Язык вокала",
+                            )
+                        with gr.Accordion("Темп и повторяемость", open=False):
+                            mus_bpm = gr.Number(
+                                value=0,
+                                precision=0,
+                                label="Темп, BPM (0 — выберет модель)",
+                            )
+                            mus_seed = gr.Number(
+                                value=0,
+                                precision=0,
+                                label="Зерно (0 — случайное; то же число повторит результат)",
+                            )
+                            mus_mp3 = gr.Checkbox(value=True, label="Подготовить MP3")
+                        btn_mus = gr.Button("Создать музыку", variant="primary")
+                        mus_status = gr.HTML("")
+                        mus_players = [
+                            gr.Audio(label=f"Вариант {i}", type="filepath", visible=False)
+                            for i in range(1, MAX_VARIANTS + 1)
+                        ]
+                        mus_files = gr.File(label="Скачать MP3", file_count="multiple", visible=False)
+
+            # 7. СРАВНЕНИЕ (Этап 6)
+            with gr.Tab("Сравнение"):
                 gr.HTML(
                     '<div class="dubl-stage-note">'
-                    "<strong>Этап 5 — Звуковые эффекты и музыка по описанию</strong><br>"
-                    "Генерация SFX (MOSS-SoundEffect v2.0, Apache-2.0) и музыки (ACE-Step, Apache-2.0) "
-                    "подключается на этапе 5."
+                    "Одна фраза, два исполнителя в случайном порядке. "
+                    "Кто из них A, а кто B, студия скажет после вашего голоса."
                     "</div>"
                 )
+                cmp_text = gr.Textbox(
+                    lines=3,
+                    value="Завтра в семь утра мы выезжаем. Ты точно ничего не забыл?",
+                    label="Фраза для сравнения",
+                )
+                cmp_engine_1 = gr.Dropdown(
+                    choices=ENGINE_CHOICES, value="qwen_custom", label="Первый участник: движок"
+                )
+                cmp_voices_1 = _voice_choices(svc, "qwen_custom")
+                cmp_voice_1 = gr.Dropdown(
+                    choices=cmp_voices_1,
+                    value=cmp_voices_1[0][1] if cmp_voices_1 else None,
+                    label="Первый участник: голос",
+                )
+                cmp_engine_2 = gr.Dropdown(
+                    choices=ENGINE_CHOICES, value="chatterbox_v3", label="Второй участник: движок"
+                )
+                cmp_voices_2 = _voice_choices(svc, "chatterbox_v3")
+                cmp_voice_2 = gr.Dropdown(
+                    choices=cmp_voices_2,
+                    value=cmp_voices_2[0][1] if cmp_voices_2 else None,
+                    label="Второй участник: голос",
+                )
+                btn_cmp_run = gr.Button("Подготовить образцы A и B", variant="primary")
+                cmp_status = gr.HTML("")
+                cmp_player_a = gr.Audio(label="Образец A", type="filepath")
+                cmp_player_b = gr.Audio(label="Образец B", type="filepath")
+                cmp_vote = gr.Radio(choices=VOTE_CHOICES, value=None, label="Ваш выбор")
+                btn_cmp_vote = gr.Button("Проголосовать и узнать, кто есть кто", variant="primary")
+                cmp_reveal = gr.HTML("")
+                btn_cmp_default = gr.Button(
+                    "Сделать победителя движком по умолчанию", variant="secondary", visible=False
+                )
+                cmp_scores = gr.Textbox(
+                    lines=4, value=cmp.scoreboard(), label="Счёт по всем голосованиям", interactive=False
+                )
 
-            # 7. ИНСТРУМЕНТЫ (Изоляция голоса, Распознавание и SRT, Словарь ударений, Память)
+            # 8. ИНСТРУМЕНТЫ (Изоляция голоса, Распознавание и SRT, Словарь ударений, Память)
             with gr.Tab("Инструменты"):
                 with gr.Tabs():
                     with gr.Tab("Изоляция голоса"):
@@ -994,7 +1142,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                         btn_refresh_sys = gr.Button("Обновить состояние памяти и Google Диска", variant="secondary")
                         sys_status = gr.HTML("")
 
-            # 8. ИСТОРИЯ
+            # 9. ИСТОРИЯ
             with gr.Tab("История"):
                 hist_dropdown = gr.Dropdown(
                     choices=_format_history_options(svc),
@@ -2761,6 +2909,206 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             )
 
         btn_dict_reset.click(_on_dict_reset, outputs=[dict_editor, dict_status])
+
+        # --- Обработчики ЗВУКОВ И МУЗЫКИ ---
+
+        def _sound_success(out: SoundJobOutput) -> tuple[Any, ...]:
+            details = "\n".join(
+                f"Вариант {v.number}: {v.stats.duration_sec:.1f} сек, "
+                f"{v.stats.lufs:.1f} LUFS, зерно {v.seed}"
+                for v in out.variants
+            )
+            players = [
+                gr.update(value=str(out.variants[i].wav_path), visible=True)
+                if i < len(out.variants)
+                else gr.update(value=None, visible=False)
+                for i in range(MAX_VARIANTS)
+            ]
+            mp3s = [str(v.mp3_path) for v in out.variants if v.mp3_path]
+            return (
+                _status_html(f"Готово.\nЗапрос к модели: {out.prompt_used}\n{details}"),
+                *players,
+                gr.update(value=mp3s or None, visible=bool(mp3s)),
+                _format_telemetry_html(svc),
+                gr.update(choices=_format_history_options(svc)),
+            )
+
+        def _sound_failure(exc: Exception) -> tuple[Any, ...]:
+            # Готовые варианты до сбоя уже лежат в истории, поэтому обновляем и её
+            return (
+                _status_html(f"Не получилось: {exc}", is_error=True),
+                *[gr.update(value=None, visible=False) for _ in range(MAX_VARIANTS)],
+                gr.update(value=None, visible=False),
+                _format_telemetry_html(svc),
+                gr.update(choices=_format_history_options(svc)),
+            )
+
+        def _on_sfx(
+            text_val: str,
+            dur_val: float,
+            var_val: float,
+            hq_val: bool,
+            seed_val: float | None,
+            mp3_val: bool,
+            progress: Any = gr.Progress(),
+        ) -> tuple[Any, ...]:
+            try:
+                return _sound_success(
+                    snd.generate_sfx(
+                        text_val,
+                        duration_sec=float(dur_val),
+                        variants=int(var_val),
+                        high_quality=bool(hq_val),
+                        seed=int(seed_val) if seed_val else None,
+                        export_mp3=bool(mp3_val),
+                        progress_cb=lambda frac, desc: progress(frac, desc=desc),
+                    )
+                )
+            except Exception as exc:
+                return _sound_failure(exc)
+
+        btn_sfx.click(
+            _on_sfx,
+            inputs=[sfx_text, sfx_duration, sfx_variants, sfx_hq, sfx_seed, sfx_mp3],
+            outputs=[sfx_status, *sfx_players, sfx_files, telemetry_box, hist_dropdown],
+        )
+
+        def _on_music(
+            text_val: str,
+            dur_val: float,
+            var_val: float,
+            lyrics_val: str,
+            vocal_val: str,
+            bpm_val: float | None,
+            seed_val: float | None,
+            mp3_val: bool,
+            progress: Any = gr.Progress(),
+        ) -> tuple[Any, ...]:
+            try:
+                return _sound_success(
+                    snd.generate_music(
+                        text_val,
+                        duration_sec=float(dur_val),
+                        variants=int(var_val),
+                        lyrics=lyrics_val or "",
+                        vocal_language=vocal_val,
+                        bpm=int(bpm_val) if bpm_val else None,
+                        seed=int(seed_val) if seed_val else None,
+                        export_mp3=bool(mp3_val),
+                        progress_cb=lambda frac, desc: progress(frac, desc=desc),
+                    )
+                )
+            except Exception as exc:
+                return _sound_failure(exc)
+
+        btn_mus.click(
+            _on_music,
+            inputs=[
+                mus_text,
+                mus_duration,
+                mus_variants,
+                mus_lyrics,
+                mus_vocal_lang,
+                mus_bpm,
+                mus_seed,
+                mus_mp3,
+            ],
+            outputs=[mus_status, *mus_players, mus_files, telemetry_box, hist_dropdown],
+        )
+
+        # --- Обработчики СРАВНЕНИЯ ---
+
+        cmp_engine_1.change(_on_engine_change, inputs=[cmp_engine_1], outputs=[cmp_voice_1])
+        cmp_engine_2.change(_on_engine_change, inputs=[cmp_engine_2], outputs=[cmp_voice_2])
+
+        def _on_cmp_run(
+            text_val: str,
+            eng_1: str,
+            voice_1: str,
+            eng_2: str,
+            voice_2: str,
+            progress: Any = gr.Progress(),
+        ) -> tuple[Any, ...]:
+            try:
+                if not voice_1 or not voice_2:
+                    raise ValueError("Выберите голос для каждого участника.")
+                pair = cmp.create(
+                    text_val,
+                    (Contender(eng_1, voice_1), Contender(eng_2, voice_2)),
+                    progress_cb=lambda frac, desc: progress(frac, desc=desc),
+                )
+                # Панель состояния и историю не обновляем: они выдали бы порядок участников
+                return (
+                    pair.comparison_id,
+                    _status_html("Образцы готовы. Прослушайте оба и проголосуйте."),
+                    pair.sample("A").wav_path,
+                    pair.sample("B").wav_path,
+                    None,
+                    "",
+                    gr.update(visible=False),
+                )
+            except Exception as exc:
+                return (
+                    "",
+                    _status_html(f"Не получилось: {exc}", is_error=True),
+                    None,
+                    None,
+                    None,
+                    "",
+                    gr.update(visible=False),
+                )
+
+        btn_cmp_run.click(
+            _on_cmp_run,
+            inputs=[cmp_text, cmp_engine_1, cmp_voice_1, cmp_engine_2, cmp_voice_2],
+            outputs=[
+                cmp_id_state,
+                cmp_status,
+                cmp_player_a,
+                cmp_player_b,
+                cmp_vote,
+                cmp_reveal,
+                btn_cmp_default,
+            ],
+        )
+
+        def _on_cmp_vote(comparison_id: str, winner: str | None) -> tuple[Any, ...]:
+            try:
+                pair = cmp.vote(comparison_id, winner or "")
+                verdict = "Ничья." if pair.winner == TIE else f"Ваш выбор: {pair.winner}."
+                return (
+                    _status_html(
+                        f"{verdict}\nA: {pair.sample('A').title}\nB: {pair.sample('B').title}"
+                    ),
+                    gr.update(visible=pair.winner != TIE),
+                    cmp.scoreboard(),
+                    _format_telemetry_html(svc),
+                    gr.update(choices=_format_history_options(svc)),
+                )
+            except Exception as exc:
+                return (
+                    _status_html(str(exc), is_error=True),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
+
+        btn_cmp_vote.click(
+            _on_cmp_vote,
+            inputs=[cmp_id_state, cmp_vote],
+            outputs=[cmp_reveal, btn_cmp_default, cmp_scores, telemetry_box, hist_dropdown],
+        )
+
+        def _on_cmp_default(comparison_id: str) -> tuple[str, Any]:
+            try:
+                engine_id = cmp.set_winner_as_default(comparison_id)
+                title = next(label for label, value in ENGINE_CHOICES if value == engine_id)
+                return _status_html(f"Движок по умолчанию: {title}."), engine_id
+            except Exception as exc:
+                return _status_html(str(exc), is_error=True), gr.update()
+
+        btn_cmp_default.click(_on_cmp_default, inputs=[cmp_id_state], outputs=[cmp_status, tts_engine])
 
         def _on_unload_vram() -> tuple[str, str]:
             prev = svc.model_manager.unload_active()

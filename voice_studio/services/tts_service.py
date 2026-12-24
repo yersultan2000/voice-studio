@@ -18,6 +18,7 @@ from voice_studio.adapters.qwen_tts import (
     Qwen3TTSCustomVoiceAdapter,
     Qwen3TTSVoiceDesignAdapter,
 )
+from voice_studio.adapters.sound_generator import AceStepMusicAdapter, MossSoundEffectAdapter
 from voice_studio.adapters.speaker_sim import SpeakerSimilarityAdapter
 from voice_studio.adapters.translator import Qwen3DubbingTranslatorAdapter
 from voice_studio.adapters.voice_changer import ChatterboxVCAdapter, OpenVoiceV2VCAdapter
@@ -117,6 +118,8 @@ class StudioTTSService:
             MelBandRoFormerIsolatorAdapter(self.env_manager, self.config.cache_dir),
             DemucsV4IsolatorAdapter(self.env_manager, self.config.cache_dir),
             Qwen3DubbingTranslatorAdapter(self.env_manager, self.config.cache_dir),
+            MossSoundEffectAdapter(self.env_manager, self.config.cache_dir),
+            AceStepMusicAdapter(self.env_manager, self.config.cache_dir),
         )
         for adapter in defaults:
             if adapter.adapter_id not in existing:

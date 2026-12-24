@@ -23,8 +23,8 @@
 | Voice Isolator (отделение голоса от музыки и сложного шума) | 3, 4 | **Mel-Band-RoFormer** (`KimberleyJSN/melbandroformer` через `audio-separator`) + альтернатива **Demucs v4** (`htdemucs_ft`) | [KimberleyJSN/melbandroformer](https://huggingface.co/KimberleyJSN/melbandroformer), [facebookresearch/demucs](https://github.com/facebookresearch/demucs) | `MIT` (обе модели и веса) | **Да** | ~3.8 ГБ (`Mel-Band-RoFormer`) / ~2.4 ГБ (`htdemucs`) | `separator` |
 | Разделение по говорящим (Diarization) | 3, 4 | **Silero VAD** (`snakers4/silero-vad`) + **ECAPA-TDNN** (`speechbrain/spkrec-ecapa-voxceleb`) + спектральная кластеризация (опц. `pyannote/speaker-diarization-community-1`) | [snakers4/silero-vad](https://github.com/snakers4/silero-vad), [pyannote-audio](https://github.com/pyannote/pyannote-audio) | `MIT` + `Apache-2.0` (опц. `CC-BY-4.0` для pyannote Community-1) | **Да** (не требует HF-токена по умолчанию) | ~0.8 ГБ | `core_audio` |
 | Перевод для дубляжа с укладкой по длительности | 4 | `Qwen/Qwen3-4B-Instruct-2507` (4-bit / fp16) | [HF Card](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507) | `Apache-2.0` | **Да** | ~5.2 ГБ (`4-bit` / `fp8`) — ~8.0 ГБ (`fp16`) | `llm_translate` |
-| Звуковые эффекты по описанию (SFX) | 5 | **MOSS-SoundEffect v2.0** (`OpenMOSS-Team/MOSS-SoundEffect-v2.0`, 1.3B Flow-Matching DiT, 48 кГц до 30 сек) | [HF Card](https://huggingface.co/OpenMOSS-Team/MOSS-SoundEffect-v2.0), [OpenMOSS/MOSS-TTS](https://github.com/OpenMOSS/MOSS-TTS) | `Apache-2.0` | **Да** (без ограничений) | ~6.2 ГБ | `moss_sfx` |
-| Музыка по описанию | 5 | **ACE-Step 1.5 / v1-3.5B** (`ACE-Step/ACE-Step-v1-3.5B` / `ACE-Music/ACE-Step-1.5`) | [ACE-Music/ACE-Step-1.5](https://github.com/ACE-Music/ACE-Step-1.5), [HF Card](https://huggingface.co/ACE-Step/ACE-Step-v1-3.5B) | `Apache-2.0` | **Да** (без ограничений) | ~6.8 ГБ | `ace_step` |
+| Звуковые эффекты по описанию (SFX) | 5 | **MOSS-SoundEffect v2.0** (`OpenMOSS-Team/MOSS-SoundEffect-v2.0`, Flow-Matching DiT, 48 кГц моно до 30 сек, описания EN / ZH) | [HF Card](https://huggingface.co/OpenMOSS-Team/MOSS-SoundEffect-v2.0), [OpenMOSS/MOSS-TTS](https://github.com/OpenMOSS/MOSS-TTS) | `Apache-2.0` | **Да** (без ограничений) | ~11.5 ГБ (оценка по размеру весов; скачивается ~11.2 ГБ) | `moss_sfx` |
+| Музыка по описанию | 5 | **ACE-Step 1.5 turbo** (`ACE-Step/Ace-Step1.5`, `acestep-v15-turbo`, 48 кГц стерео, 8 шагов) | [ace-step/ACE-Step-1.5](https://github.com/ace-step/ACE-Step-1.5), [HF Card](https://huggingface.co/ACE-Step/Ace-Step1.5) | `MIT` | **Да** | ~7.5 ГБ (оценка) | `ace_step` |
 
 ---
 
@@ -72,8 +72,9 @@
 ### 4. Перевод, звуковые эффекты и музыка (Этапы 4–5)
 
 - **Перевод для дубляжа**: выбран `Qwen/Qwen3-4B-Instruct-2507` (`Apache-2.0`, ~5.2 ГБ VRAM в 4-bit/fp8). В отличие от `NLLB-200` (`CC-BY-NC-4.0` — запрет коммерции!) и буквальных `OPUS-MT`, инструктивная модель умеет адаптировать длину русской/английской фразы под тайминг исходной реплики (`укладка текста`), после чего пользователь может отредактировать любую строку вручную.
-- **Звуковые эффекты (SFX)**: выбран **`OpenMOSS-Team/MOSS-SoundEffect-v2.0`** (`Apache-2.0`, 1.3B DiT + Flow Matching, 48 кГц, до 30 сек, ~6.2 ГБ VRAM). Это редкая современная SFX-модель с чистой лицензией `Apache-2.0` без некоммерческих оговорок.
-- **Музыка по описанию**: выбран **`ACE-Step 1.5 / v1-3.5B`** (`Apache-2.0`, ~6.8 ГБ VRAM на T4), превосходящий `MusicGen` по длительности, структуре композиции и лицензионной чистоте.
+- **Звуковые эффекты (SFX)**: выбран **`OpenMOSS-Team/MOSS-SoundEffect-v2.0`** (`Apache-2.0`, DiT + Flow Matching, 48 кГц моно, до 30 сек, оценка ~11.5 ГБ VRAM — на T4 помещается только потому, что остальные модели выгружены). Это редкая современная SFX-модель с чистой лицензией `Apache-2.0` без некоммерческих оговорок.
+- **Музыка по описанию**: выбран **`ACE-Step 1.5 turbo`** (`MIT`, оценка ~7.5 ГБ VRAM): композиции до 4 минут, песни со словами и лицензия, разрешающая коммерческое использование, в отличие от весов `MusicGen`. Языковая модель-планировщик (3.7 ГБ) не скачивается: студия работает в режиме «только DiT».
+- **Язык описаний**: обе модели студия получает на английском. Русское описание переводит `Qwen3-4B`, готовый запрос показывается в интерфейсе.
 
 ---
 
@@ -94,4 +95,4 @@
 | `hkchengrex/MMAudio` | Video-to-SFX | `CC-BY-NC-4.0` (веса) | Код `MIT`, но чекпоинты строго `CC-BY-NC-4.0`. |
 | `FunAudioLLM/ThinkSound` | Foley / SFX | Non-Commercial | В README явно запрещено коммерческое использование. |
 | `stabilityai/stable-audio-open-1.0` / `small` | SFX | Stability AI Community License | Требует регистрации, gated-доступа и ограничивает выручку порогом \$1M/год. Заменён на `MOSS-SoundEffect-v2.0` (`Apache-2.0`). |
-| `facebook/musicgen-*` | Музыка | `CC-BY-NC-4.0` | Веса Meta AudioCraft закрыты для коммерческого использования; заменён на `ACE-Step` (`Apache-2.0`). |
+| `facebook/musicgen-*` | Музыка | `CC-BY-NC-4.0` | Веса Meta AudioCraft закрыты для коммерческого использования; заменён на `ACE-Step 1.5` (`MIT`). |

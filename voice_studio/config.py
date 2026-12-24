@@ -58,6 +58,10 @@ class StudioConfig:
         return self.root_dir / "exports"
 
     @property
+    def comparisons_dir(self) -> Path:
+        return self.root_dir / "comparisons"
+
+    @property
     def dictionaries_dir(self) -> Path:
         return self.root_dir / "dictionaries"
 
@@ -77,6 +81,7 @@ class StudioConfig:
             self.projects_dir,
             self.checkpoints_dir,
             self.exports_dir,
+            self.comparisons_dir,
             self.dictionaries_dir,
             self.cache_dir,
             self.envs_dir,

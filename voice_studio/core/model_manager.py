@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from voice_studio.config import MODEL_DOWNLOAD_MIN_FREE_GB, StudioConfig
@@ -137,6 +138,7 @@ class SubprocessWorkerClient:
         self.backend_class = backend_class
         self.init_kwargs = init_kwargs or {}
         self._proc: subprocess.Popen[str] | None = None
+        self.log_path: Path = env_manager.config.cache_dir / "logs" / f"worker_{env_name}.log"
         self._lock = threading.Lock()
 
     @property
@@ -150,15 +152,19 @@ class SubprocessWorkerClient:
         sub_env = self.env_manager.build_subprocess_env(self.env_name)
         if progress_cb:
             progress_cb("Запуск изолированного процесса модели и загрузка весов...")
-        self._proc = subprocess.Popen(
-            [sys.executable, "-m", "voice_studio.core.worker"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            env=sub_env,
-        )
+        # stderr пишем в файл, а не в PIPE: прогресс-бары загрузки весов переполнили бы
+        # непрочитанный буфер канала (64 КБ), и процесс модели завис бы навсегда.
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.log_path.open("wb") as log_file:
+            self._proc = subprocess.Popen(
+                [sys.executable, "-m", "voice_studio.core.worker"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=log_file,
+                text=True,
+                bufsize=1,
+                env=sub_env,
+            )
         try:
             self._request(
                 {
@@ -205,8 +211,8 @@ class SubprocessWorkerClient:
             raw = proc.stdout.readline()
             if not raw:
                 stderr_tail = ""
-                if proc.stderr is not None:
-                    stderr_tail = proc.stderr.read()[-1200:]
+                if self.log_path.exists():
+                    stderr_tail = self.log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
                 raise RuntimeError(
                     f"Процесс модели неожиданно завершился. Подробности:\n{stderr_tail}"
                 )

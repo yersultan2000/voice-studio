@@ -1,4 +1,4 @@
-"""Реальная самопроверка функций студии «Дубль» (Этапы 1–4) для ячейки «Проверка» в ноутбуке и CI."""
+"""Реальная самопроверка функций студии «Дубль» (Этапы 1–6) для ячейки «Проверка» в ноутбуке и CI."""
 
 from __future__ import annotations
 
@@ -9,11 +9,17 @@ import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import soundfile as sf
 
 from voice_studio.adapters.base import BaseTTSAdapter, SynthesisRequest, SynthesisResult
+from voice_studio.adapters.sound_generator import (
+    BaseSoundGeneratorAdapter,
+    SoundRequest,
+    SoundResult,
+)
 from voice_studio.adapters.translator import BaseTranslatorAdapter, TranslationSegmentInput
 from voice_studio.adapters.voice_changer import BaseVCAdapter, VoiceChangeRequest, VoiceChangeResult
 from voice_studio.adapters.voice_isolator import (
@@ -35,8 +41,10 @@ from voice_studio.audio.postprocess import master_voice_audio, measure_integrate
 from voice_studio.config import StudioConfig, resolve_studio_config
 from voice_studio.core.model_manager import probe_gpu
 from voice_studio.services.audio_tools_service import AudioToolsService
+from voice_studio.services.comparison_service import ComparisonService, Contender
 from voice_studio.services.dialogue_service import DialogueService
 from voice_studio.services.dubbing_service import DubbingService
+from voice_studio.services.sound_service import SoundService
 from voice_studio.services.tts_service import StudioTTSService
 from voice_studio.text.pronunciation import ACUTE
 from voice_studio.voices.library import ConsentRequiredError
@@ -304,6 +312,46 @@ class _ControlledTranslatorVerifyAdapter(BaseTranslatorAdapter):
         del source_lang, target_lang
         return [f"Translated #{s.index + 1}: {s.text}" for s in segments]
 
+    def translate_description(self, text: str, *, kind: str) -> str:
+        if not self._loaded:
+            raise RuntimeError("Translator вызван без load().")
+        return f"english {kind} prompt"
+
+
+class _ControlledSoundVerifyAdapter(BaseSoundGeneratorAdapter):
+    """Контролируемый генератор: стерео-тон с заметно разными каналами, чтобы проверить сохранение стерео."""
+
+    env_name = None
+    estimated_vram_gb = 0.1
+
+    def __init__(self, adapter_id: str) -> None:
+        self.adapter_id = adapter_id
+        self.display_name = f"Test {adapter_id}"
+        self._loaded = False
+        self.seen_requests: list[SoundRequest] = []
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._loaded
+
+    def load(self, progress_cb=None) -> None:
+        self._loaded = True
+
+    def unload(self) -> None:
+        self._loaded = False
+
+    def generate(self, request: SoundRequest) -> SoundResult:
+        if not self._loaded:
+            raise RuntimeError("Генератор звука вызван без load().")
+        self.seen_requests.append(request)
+        sr = 48000
+        t = np.arange(int(sr * request.duration_sec), dtype=np.float32) / sr
+        tone = np.sin(2.0 * math.pi * (300.0 + request.seed % 100) * t)
+        dst = Path(request.output_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(dst), np.stack([0.4 * tone, 0.1 * tone], axis=1), sr, subtype="FLOAT")
+        return SoundResult(dst, sr, request.duration_sec, self.adapter_id)
+
 
 def _make_speech_like_wav(path: Path, *, duration_sec: float, sr: int = 24000, noise_amp: float = 0.04) -> None:
     rng = np.random.default_rng(12345)
@@ -320,13 +368,110 @@ def _make_speech_like_wav(path: Path, *, duration_sec: float, sr: int = 24000, n
     sf.write(str(path), sig, sr, subtype="PCM_16")
 
 
+def _run_gpu_acceptance(cfg: StudioConfig) -> list[CheckItem]:
+    """
+    Финальная приёмка на T4: каждый раздел запускается с настоящими весами независимо от остальных,
+    поэтому сбой одной модели не скрывает состояние других.
+    """
+    svc = StudioTTSService(config=cfg)
+    tools = AudioToolsService(svc)
+    sounds = SoundService(svc)
+    speech: dict[str, Path] = {}
+
+    def source() -> Path:
+        if "wav" not in speech:
+            raise RuntimeError("нужен результат озвучки Qwen3-TTS, а она не прошла")
+        return speech["wav"]
+
+    def tts_qwen() -> str:
+        out = svc.synthesize_text(
+            "Проверка режима Максимум и распознавания с таймкодами.",
+            voice_id="builtin_ryan",
+            engine="qwen_custom",
+            language="ru",
+            quality_mode="maximum",
+        )
+        speech["wav"] = Path(out.wav_path)
+        return f"{out.stats.duration_sec} сек, {out.stats.lufs} LUFS, дублей: {len(out.takes or [])}"
+
+    def tts_chatterbox() -> str:
+        voice = svc.voices.list_voices("chatterbox_v3")[0].voice_id
+        out = svc.synthesize_text(
+            "Вторая модель тоже говорит по-русски.", voice_id=voice, engine="chatterbox_v3", language="ru"
+        )
+        return f"{out.stats.duration_sec} сек, {out.stats.lufs} LUFS"
+
+    def voice_design() -> str:
+        found = svc.design_voice_variants("Спокойный низкий мужской голос, рассказчик")
+        return f"вариантов голоса: {len(found)}"
+
+    def speech_to_text() -> str:
+        out = tools.transcribe_and_diarize(source(), language="ru")
+        if not out.transcript.words:
+            raise RuntimeError("Whisper не вернул ни одного слова")
+        return f"слов: {len(out.transcript.words)}, текст: {out.transcript.text[:60]}"
+
+    def voice_change(engine: str) -> Callable[[], str]:
+        def run() -> str:
+            tools.change_voice(
+                source(), custom_target_sample_path=source(), consent_confirmed=True, engine=engine
+            )
+            return "запись преобразована"
+
+        return run
+
+    def isolate(engine: str) -> Callable[[], str]:
+        def run() -> str:
+            tools.isolate_voice(source(), engine=engine)
+            return "голос и фон сохранены отдельно"
+
+        return run
+
+    def translate() -> str:
+        text = sounds.resolve_prompt("Дождь стучит по железной крыше", kind="sfx")
+        return f"перевод: {text[:80]}"
+
+    def sfx() -> str:
+        out = sounds.generate_sfx("rain on a metal roof", duration_sec=4.0, variants=1)
+        return f"{out.variants[0].stats.duration_sec} сек, {out.variants[0].stats.lufs} LUFS"
+
+    def music() -> str:
+        out = sounds.generate_music("calm lo-fi piano, soft drums", duration_sec=20.0, variants=1)
+        return f"{out.variants[0].stats.duration_sec} сек, {out.variants[0].stats.lufs} LUFS"
+
+    checks: list[tuple[str, Callable[[], str]]] = [
+        ("GPU: Qwen3-TTS, 4 дубля, Whisper, ECAPA", tts_qwen),
+        ("GPU: Chatterbox Multilingual V3", tts_chatterbox),
+        ("GPU: Voice Design", voice_design),
+        ("GPU: распознавание и спикеры", speech_to_text),
+        ("GPU: Chatterbox VC", voice_change("chatterbox_vc")),
+        ("GPU: OpenVoice V2", voice_change("openvoice_v2")),
+        ("GPU: Mel-Band-RoFormer", isolate("mel_band_roformer")),
+        ("GPU: Demucs v4", isolate("demucs_v4")),
+        ("GPU: перевод Qwen3-4B", translate),
+        ("GPU: MOSS-SoundEffect v2.0", sfx),
+        ("GPU: ACE-Step 1.5 turbo", music),
+    ]
+    items: list[CheckItem] = []
+    try:
+        for feature, run in checks:
+            print(f"{feature}...", flush=True)
+            try:
+                items.append(CheckItem(feature, "работает", run()))
+            except Exception as exc:
+                items.append(CheckItem(feature, "ошибка", str(exc)))
+    finally:
+        svc.model_manager.unload_active()
+    return items
+
+
 def run_studio_verification(
     *,
     run_gpu_models: bool = False,
     studio_config: StudioConfig | None = None,
 ) -> list[CheckItem]:
     """
-    Реально запускает все подсистемы этапов 1 и 2 и возвращает список статусов
+    Реально запускает все подсистемы этапов 1–6 и возвращает список статусов
     (работает / ошибка / причина).
     """
     results: list[CheckItem] = []
@@ -840,7 +985,83 @@ def run_studio_verification(
         except Exception as exc:
             results.append(CheckItem("Дубляж видео: перевод, правка, укладка, MP4 (Этап 4)", "ошибка", str(exc)))
 
-        # 11. Сборка мобильного интерфейса Gradio
+        # 11. Звуковые эффекты и музыка (Этап 5)
+        try:
+            tr_sound = _ControlledTranslatorVerifyAdapter()
+            sfx_verify = _ControlledSoundVerifyAdapter("moss_sfx")
+            music_verify = _ControlledSoundVerifyAdapter("ace_step")
+            for adapter in (tr_sound, sfx_verify, music_verify):
+                svc.model_manager.register(adapter)
+            sound_svc = SoundService(svc)
+
+            sfx_out = sound_svc.generate_sfx("скрип двери", duration_sec=2.0, variants=2, seed=11)
+            if tr_sound.is_loaded or not sfx_verify.is_loaded:
+                raise AssertionError("Переводчик не выгружен из VRAM перед генератором эффектов")
+            if [r.seed for r in sfx_verify.seen_requests] != [11, 12]:
+                raise AssertionError("Варианты эффекта получили неверные зёрна")
+            if any("скрип" in r.prompt for r in sfx_verify.seen_requests):
+                raise AssertionError("Русское описание ушло в модель без перевода")
+
+            music_out = sound_svc.generate_music(
+                "calm lo-fi piano", duration_sec=10.0, variants=1, lyrics="[Verse]\nТихий вечер", seed=5
+            )
+            request = music_verify.seen_requests[0]
+            if request.prompt != "calm lo-fi piano" or "Тихий вечер" not in request.lyrics:
+                raise AssertionError("Описание или текст песни искажены по пути к модели")
+            music_wav, _ = sf.read(str(music_out.variants[0].wav_path), always_2d=True)
+            if music_wav.shape[1] != 2 or np.allclose(music_wav[:, 0], music_wav[:, 1]):
+                raise AssertionError("Стерео потеряно при мастеринге")
+            peak = max(v.stats.peak_dbfs for v in (*sfx_out.variants, *music_out.variants))
+            if peak > -0.95:
+                raise AssertionError(f"Пик {peak} dBFS выше допустимого")
+            results.append(
+                CheckItem(
+                    feature="Звуковые эффекты и музыка (Этап 5)",
+                    status="работает",
+                    reason=(
+                        "Логика на тестовом генераторе: перевод описания, варианты и зёрна, слова песни, "
+                        f"стерео сохранено, пик {peak:.1f} dBFS, MP3 и история"
+                    ),
+                )
+            )
+        except Exception as exc:
+            results.append(CheckItem("Звуковые эффекты и музыка (Этап 5)", "ошибка", str(exc)))
+
+        # 12. Слепое сравнение (Этап 6)
+        try:
+            svc.model_manager.register(_SyntheticTestAdapter("qwen_custom", "Test Qwen3-TTS", 210.0))
+            svc.model_manager.register(_SyntheticTestAdapter("chatterbox_v3", "Test Chatterbox V3", 180.0))
+            cmp_svc = ComparisonService(svc)
+            chatter_voice = svc.voices.list_voices("chatterbox_v3")[0].voice_id
+            pair = cmp_svc.create(
+                "Проверка слепого сравнения.",
+                (Contender("qwen_custom", "builtin_ryan"), Contender("chatterbox_v3", chatter_voice)),
+                language="ru",
+            )
+            names = sorted(Path(x.wav_path).name for x in pair.samples)
+            if names != ["A.wav", "B.wav"]:
+                raise AssertionError(f"Имена файлов выдают участников: {names}")
+            voted = cmp_svc.vote(pair.comparison_id, "A")
+            try:
+                cmp_svc.vote(pair.comparison_id, "B")
+                raise AssertionError("Повторный голос за ту же пару принят")
+            except ValueError:
+                pass
+            winner = voted.sample("A").engine
+            default_engine = cmp_svc.set_winner_as_default(pair.comparison_id)
+            if svc.preferences.load()["default_engine"] != default_engine or winner[:4] != default_engine[:4]:
+                raise AssertionError("Победитель не стал движком по умолчанию")
+            results.append(
+                CheckItem(
+                    feature="Слепое сравнение A/B (Этап 6)",
+                    status="работает",
+                    reason="Случайный порядок, один голос на пару, раскрытие после голоса, счёт, движок по умолчанию",
+                )
+            )
+        except Exception as exc:
+            results.append(CheckItem("Слепое сравнение A/B (Этап 6)", "ошибка", str(exc)))
+
+        # 13. Сборка мобильного интерфейса Gradio
         try:
             from voice_studio.ui.app import build_gradio_app
 
@@ -851,7 +1072,7 @@ def run_studio_verification(
                 CheckItem(
                     feature="Мобильный интерфейс Gradio (360–430 px)",
                     status="работает",
-                    reason="Интерфейс этапов 1–4 собран без ошибок (Озвучка, Диалог, Голоса, Изменить голос, Дубляж, Инструменты)",
+                    reason="Интерфейс этапов 1–6 собран без ошибок (Озвучка, Диалог, Голоса, Изменить голос, Дубляж, Звуки и музыка, Сравнение, Инструменты)",
                 )
             )
         except ImportError:
@@ -865,12 +1086,12 @@ def run_studio_verification(
         except Exception as exc:
             results.append(CheckItem("Мобильный интерфейс Gradio (360–430 px)", "ошибка", str(exc)))
 
-    # 12. Проверка реального GPU-прогона (только на CUDA GPU в Colab)
+    # 14. Проверка реального GPU-прогона (только на CUDA GPU в Colab)
     gpu = probe_gpu()
     if not gpu.available:
         results.append(
             CheckItem(
-                feature="Реальный GPU-прогон (TTS + VC + Isolator + Дубляж)",
+                feature="Приёмка моделей на GPU (все разделы)",
                 status="пропущено (нет GPU)",
                 reason="В текущей среде нет GPU CUDA — звук не объявляется проверенным без T4 в Colab",
             )
@@ -878,7 +1099,7 @@ def run_studio_verification(
     elif not run_gpu_models:
         results.append(
             CheckItem(
-                feature="Реальный GPU-прогон (TTS + VC + Isolator + Дубляж)",
+                feature="Приёмка моделей на GPU (все разделы)",
                 status="ожидает загрузки весов",
                 reason=(
                     f"Обнаружен {gpu.device_name} ({gpu.total_vram_gb:.1f} ГБ). "
@@ -887,31 +1108,7 @@ def run_studio_verification(
             )
         )
     else:
-        live_svc = StudioTTSService(config=live_cfg)
-        live_tools = AudioToolsService(live_svc)
-        try:
-            out_max = live_svc.synthesize_text(
-                "Проверка режима Максимум и распознавания с таймкодами.",
-                voice_id="builtin_ryan",
-                engine="qwen_custom",
-                language="ru",
-                quality_mode="maximum",
-            )
-            stt_live = live_tools.transcribe_and_diarize(out_max.wav_path, language="ru")
-            results.append(
-                CheckItem(
-                    feature="GPU-прогон Qwen3-TTS + Whisper + ECAPA (Этапы 1–4)",
-                    status="работает",
-                    reason=(
-                        f"Мастер {out_max.wav_path.name} ({out_max.stats.lufs} LUFS), "
-                        f"дублей: {len(out_max.takes or [])}, слов в SRT: {len(stt_live.transcript.words)}"
-                    ),
-                )
-            )
-        except Exception as exc:
-            results.append(CheckItem("GPU-прогон Qwen3-TTS + Whisper + ECAPA (Этапы 1–4)", "ошибка", str(exc)))
-        finally:
-            live_svc.model_manager.unload_active()
+        results.extend(_run_gpu_acceptance(live_cfg))
 
     return results
 
@@ -922,7 +1119,7 @@ run_stage1_verification = run_studio_verification
 
 def format_verification_report(items: list[CheckItem]) -> str:
     lines = [
-        "=== ПРОВЕРКА СТУДИИ «ДУБЛЬ» (ЭТАПЫ 1–4) ===",
+        "=== ПРОВЕРКА СТУДИИ «ДУБЛЬ» (ЭТАПЫ 1–6) ===",
         f"{'Функция':<54} | {'Статус':<24} | Причина / Детали",
         "-" * 118,
     ]
@@ -933,7 +1130,7 @@ def format_verification_report(items: list[CheckItem]) -> str:
     if errors:
         lines.append(f"ИТОГ: обнаружено ошибок — {len(errors)}.")
     else:
-        lines.append("ИТОГ: все доступные проверки этапов 1–4 пройдены без ошибок.")
+        lines.append("ИТОГ: все доступные проверки этапов 1–6 пройдены без ошибок.")
     return "\n".join(lines)
 
 

@@ -49,14 +49,16 @@ def _to_source_lines(code: str) -> list[str]:
 def build_notebook_dict() -> dict:
     bundle_b64 = build_embedded_bundle_b64()
 
-    md_intro = f"""# ДУБЛЬ — Открытая студия речевого монтажа (Этапы 1–4)
+    md_intro = f"""# ДУБЛЬ — Открытая студия речевого монтажа (Этапы 1–6)
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)]({COLAB_BADGE_URL})
 
 **Как запустить с телефона:**
 1. В меню Google Colab проверьте, что выбран ускоритель **GPU T4** (`Среда выполнения -> Сменить среду выполнения -> T4 GPU`).
 2. Нажмите **«Выполнить все»** (`Run all`) и разрешите подключение **Google Диска** во всплывающем окне, чтобы голоса, наборы эмоций, проекты диалогов и дубляжа, словарь ударений и история сохранялись между перезапусками.
-3. Веса моделей (`Qwen3-TTS`, `Chatterbox V3 / VC`, `OpenVoice V2`, `Mel-Band-RoFormer`, `Demucs v4`, `faster-whisper`, `ECAPA-TDNN`, `Qwen3-4B-Instruct`) **не скачиваются заранее** — загрузка начнётся только при первом нажатии кнопки в нужном разделе.
+3. Веса моделей (`Qwen3-TTS`, `Chatterbox V3 / VC`, `OpenVoice V2`, `Mel-Band-RoFormer`, `Demucs v4`, `faster-whisper`, `ECAPA-TDNN`, `Qwen3-4B-Instruct`, `MOSS-SoundEffect v2.0`, `ACE-Step 1.5`) **не скачиваются заранее** — загрузка начнётся только при первом нажатии кнопки в нужном разделе.
+
+Все разделы, решение проблем и приёмка: [руководство для телефона](https://github.com/yersultan2000/voice-studio/blob/main/docs/PHONE_GUIDE.md).
 """
 
     cell1_setup = f'''# @title 1. Подключение Google Диска и установка ядра студии
@@ -117,8 +119,8 @@ print(f"Студия готова. Хранилище: {{cfg.root_dir}} (Google 
 print(f"Устройство: {{gpu.device_name}} | Свободно VRAM: {{gpu.free_vram_gb:.1f}} / {{gpu.total_vram_gb:.1f}} ГБ")
 '''
 
-    cell2_verify = '''# @title 2. Проверка (Этапы 1–4: реальный запуск функций -> работает / ошибка / причина)
-# Поставьте True, если хотите прямо в этой ячейке скачать веса и прогнать GPU-проверку на T4:
+    cell2_verify = '''# @title 2. Проверка (Этапы 1–6: реальный запуск функций -> работает / ошибка / причина)
+# Поставьте True, если хотите прямо в этой ячейке скачать веса (больше 30 ГБ) и проверить каждую модель на T4:
 RUN_GPU_SYNTHESIS_CHECK = False
 
 from voice_studio.verification import format_verification_report, run_studio_verification

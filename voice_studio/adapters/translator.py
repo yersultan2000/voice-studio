@@ -117,6 +117,12 @@ class BaseTranslatorAdapter(ABC):
         target_lang: str,
     ) -> list[str]: ...
 
+    def translate_description(self, text: str, *, kind: str) -> str:
+        """Переводит описание звука (`kind="sfx"`) или музыки (`kind="music"`) на английский."""
+        del kind
+        seg = TranslationSegmentInput(index=0, start_sec=0.0, end_sec=30.0, speaker="", text=text)
+        return self.translate_segments([seg], source_lang="ru", target_lang="en")[0]
+
 
 class Qwen3TranslatorWorkerBackend:
     """
@@ -252,6 +258,37 @@ class Qwen3TranslatorWorkerBackend:
             results.append(tr if tr else str(item["text"]).strip())
         return results
 
+    def translate_description_rpc(self, *, text: str, kind: str) -> dict[str, Any]:
+        if self._model is None:
+            self.load()
+        import torch
+
+        subject = (
+            "a music generation model. Name genre, mood, instruments and tempo that the user mentions"
+            if kind == "music"
+            else "a sound effect generation model. Describe the audible source, action and space"
+        )
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    f"Translate the user's description into a concise English prompt for {subject}. "
+                    "Keep every detail, do not invent new ones. Reply with the prompt only, no quotes."
+                ),
+            },
+            {"role": "user", "content": text},
+        ]
+        prompt_text = self._tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        inputs = self._tokenizer([prompt_text], return_tensors="pt").to(self._model.device)
+        with torch.inference_mode():
+            gen_ids = self._model.generate(**inputs, max_new_tokens=220, do_sample=False)
+        decoded = self._tokenizer.decode(
+            gen_ids[0][inputs.input_ids.shape[1] :], skip_special_tokens=True
+        )
+        return {"text": " ".join(decoded.split()).strip(' "')}
+
     def translate_batch_rpc(
         self,
         *,
@@ -369,3 +406,13 @@ class Qwen3DubbingTranslatorAdapter(BaseTranslatorAdapter):
             assert self._worker is not None
             raw = self._worker.call("translate_batch_rpc", **payload)
         return [str(t) for t in raw.get("translations", [])]
+
+    def translate_description(self, text: str, *, kind: str) -> str:
+        if not self.is_loaded:
+            self.load()
+        if self._inproc_backend is not None:
+            raw = self._inproc_backend.translate_description_rpc(text=text, kind=kind)
+        else:
+            assert self._worker is not None
+            raw = self._worker.call("translate_description_rpc", text=text, kind=kind)
+        return str(raw["text"])

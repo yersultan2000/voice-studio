@@ -476,3 +476,73 @@ def export_audio(
             tmp_wav.unlink(missing_ok=True)
 
     raise ValueError(f"Неподдерживаемый формат экспорта: {fmt}")
+
+
+def measure_multichannel_lufs(audio: np.ndarray, sr: int) -> float:
+    """Громкость моно/стерео `(отсчёты, каналы)` по BS.1770-4: энергии каналов складываются."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    if arr.shape[0] == 0 or float(np.max(np.abs(arr))) < 1e-7:
+        return -70.0
+    power = np.zeros(arr.shape[0], dtype=np.float64)
+    for ch in range(arr.shape[1]):
+        weighted = np.asarray(_k_weighting_filter(arr[:, ch], sr), dtype=np.float64)
+        power += weighted * weighted
+
+    block = min(arr.shape[0], max(1, int(round(0.4 * sr))))
+    step = max(1, int(round(0.1 * sr)))
+    cumulative = np.concatenate([[0.0], np.cumsum(power)])
+    starts = np.arange(0, arr.shape[0] - block + 1, step)
+    energies = (cumulative[starts + block] - cumulative[starts]) / block
+    loudness = -0.691 + 10.0 * np.log10(np.maximum(energies, 1e-12))
+    gated = energies[loudness > -70.0]
+    if gated.size == 0:
+        return -70.0
+    relative_gate = -0.691 + 10.0 * math.log10(float(np.mean(gated))) - 10.0
+    final = energies[(loudness > -70.0) & (loudness > relative_gate)]
+    if final.size == 0:
+        return -70.0
+    return -0.691 + 10.0 * math.log10(float(np.mean(final)))
+
+
+def master_sound(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    target_lufs: float,
+    true_peak_dbtp: float = -1.0,
+    fade_in_sec: float = 0.004,
+    fade_out_sec: float = 0.03,
+) -> tuple[np.ndarray, AudioStats]:
+    """
+    Мастеринг эффектов и музыки с сохранением стерео и динамики: только фейды по краям и единое
+    усиление, ограниченное истинным пиком (без лимитера, чтобы не раздавить удары и атаки).
+    """
+    arr = np.nan_to_num(np.asarray(audio, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0).copy()
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    n = arr.shape[0]
+    if n == 0 or float(np.max(np.abs(arr))) < 1e-5:
+        raise ValueError("Модель вернула тишину. Уточните описание или попробуйте другое зерно.")
+
+    n_in = min(n // 2, int(fade_in_sec * sr))
+    n_out = min(n // 2, int(fade_out_sec * sr))
+    if n_in > 1:
+        arr[:n_in] *= np.linspace(0.0, 1.0, n_in, dtype=np.float32)[:, None]
+    if n_out > 1:
+        arr[-n_out:] *= np.linspace(1.0, 0.0, n_out, dtype=np.float32)[:, None]
+
+    true_peak = float(np.max(np.abs(signal.resample_poly(arr, 4, 1, axis=0))))
+    true_peak = max(true_peak, float(np.max(np.abs(arr))), 1e-9)
+    loudness_gain = 10.0 ** ((target_lufs - measure_multichannel_lufs(arr, sr)) / 20.0)
+    peak_gain = 10.0 ** (true_peak_dbtp / 20.0) / true_peak
+    gain = min(loudness_gain, peak_gain)
+    arr *= gain
+    stats = AudioStats(
+        round(n / float(sr), 3),
+        sr,
+        round(measure_multichannel_lufs(arr, sr), 2),
+        round(20.0 * math.log10(max(float(np.max(np.abs(arr))), 1e-9)), 2),
+    )
+    return arr, stats
