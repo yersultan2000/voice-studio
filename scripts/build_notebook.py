@@ -103,6 +103,10 @@ if str(STUDIO_DIR) not in sys.path:
     sys.path.insert(0, str(STUDIO_DIR))
 os.chdir(STUDIO_DIR)
 
+# Если сессия уже работала, в памяти остался прежний код: сбрасываем его, чтобы применилось обновление
+for loaded_module in [m for m in sys.modules if m.split(".")[0] == "voice_studio"]:
+    del sys.modules[loaded_module]
+
 # 3. Устанавливаем только лёгкие базовые зависимости интерфейса и обработки звука
 # (сами нейросети ставятся в изолированные окружения только при первом запуске раздела)
 subprocess.check_call([

@@ -162,3 +162,19 @@ def test_notebook_structure_verification_cell_and_embedded_bundle() -> None:
     items = run_stage1_verification(run_gpu_models=False)
     errors = [i for i in items if i.status == "ошибка"]
     assert not errors, f"Ячейка «Проверка» вернула ошибки: {errors}"
+
+
+def test_first_notebook_cell_drops_previously_loaded_studio_code() -> None:
+    """Повторный Run all в живой сессии обязан применить обновление с GitHub, а не код из памяти."""
+    import json
+    import types
+    from pathlib import Path
+
+    notebook = json.loads((Path(__file__).parents[1] / "voice_studio.ipynb").read_text(encoding="utf-8"))
+    setup = "".join(notebook["cells"][1]["source"])
+    start = setup.index("for loaded_module in")
+    snippet = setup[start : setup.index("\n\n", start)]
+    fake_sys = types.SimpleNamespace(modules={"voice_studio": 1, "voice_studio.config": 1, "voice_studio_x": 1, "os": 1})
+    exec(snippet, {"sys": fake_sys})
+    assert set(fake_sys.modules) == {"voice_studio_x", "os"}
+    assert setup.index('"pull"') < start < setup.index("from voice_studio.config")
