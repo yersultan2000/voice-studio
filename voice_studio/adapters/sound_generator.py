@@ -75,6 +75,32 @@ def _release_cuda() -> None:
         pass
 
 
+def decode_latents_in_windows(
+    decode: Callable[[Any], Any],
+    latents: Any,
+    *,
+    hop_length: int,
+    needed_samples: int,
+    window_frames: int,
+    margin_frames: int,
+) -> Any:
+    """
+    Декодирует латенты `(B, D, T)` короткими окнами с запасом по краям и только до нужной длины.
+    Декодер свёрточный, поэтому после отбрасывания запаса стыки совпадают с цельным декодированием.
+    """
+    import torch
+
+    total = min(latents.shape[-1], -(-needed_samples // hop_length))
+    pieces: list[Any] = []
+    for start in range(0, total, window_frames):
+        end = min(total, start + window_frames)
+        left = max(0, start - margin_frames)
+        right = min(latents.shape[-1], end + margin_frames)
+        wav = decode(latents[..., left:right])
+        pieces.append(wav[..., (start - left) * hop_length : (end - left) * hop_length].cpu())
+    return torch.cat(pieces, dim=-1)
+
+
 class MossSoundEffectWorkerBackend:
     """Официальный `MossSoundEffectPipeline` (DiT 1.4B + DAC VAE + текстовый энкодер Qwen3-1.7B)."""
 
@@ -82,6 +108,7 @@ class MossSoundEffectWorkerBackend:
         self.model_id = model_id
         self.cache_dir = cache_dir
         self._pipe: Any = None
+        self._needed_samples = 0
 
     def load(self) -> None:
         if self._pipe is not None:
@@ -98,6 +125,20 @@ class MossSoundEffectWorkerBackend:
             self.model_id,
             torch_dtype=torch.bfloat16,
             device="cuda" if torch.cuda.is_available() else "cpu",
+        )
+        # Модель всегда декодирует полные 30 секунд одним куском, а на T4 рядом с ~11,5 ГБ весов
+        # на это не остаётся памяти. Декодируем только запрошенную длину короткими окнами.
+        vae = self._pipe.engine.vae
+        full_decode = vae.decode
+        hop = int(vae.hop_length)
+        frames_per_sec = max(1, round(self._pipe.sample_rate / hop))
+        vae.decode = lambda latents: decode_latents_in_windows(
+            full_decode,
+            latents,
+            hop_length=hop,
+            needed_samples=self._needed_samples,
+            window_frames=4 * frames_per_sec,
+            margin_frames=frames_per_sec,
         )
 
     def unload(self) -> None:
@@ -116,6 +157,7 @@ class MossSoundEffectWorkerBackend:
     ) -> dict[str, Any]:
         if self._pipe is None:
             self.load()
+        self._needed_samples = int(self._pipe.sample_rate * float(duration_sec))
         audio = self._pipe(
             prompt=prompt,
             seconds=float(duration_sec),

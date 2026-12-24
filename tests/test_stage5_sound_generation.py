@@ -274,3 +274,24 @@ def test_music_limiter_raises_loudness_and_keeps_stereo_and_peak() -> None:
 def test_versions_that_broke_real_models_stay_pinned(env_name: str, requirement: str) -> None:
     """Найдено прогоном с настоящими весами: пакеты импортировались, но модель падала при работе."""
     assert requirement in ENV_SPECS[env_name].deps_packages
+
+
+def test_windowed_decode_matches_whole_decode_and_stops_at_needed_length() -> None:
+    torch = pytest.importorskip("torch")
+    from voice_studio.adapters.sound_generator import decode_latents_in_windows
+
+    hop, seen = 4, []
+
+    def decode(z):
+        seen.append(z.shape[-1])
+        smooth = torch.nn.functional.avg_pool1d(z, 3, stride=1, padding=1, count_include_pad=True)
+        return smooth.repeat_interleave(hop, dim=-1)
+
+    latents = torch.arange(100, dtype=torch.float32).sin().reshape(1, 1, 100)
+    whole = decode(latents)[..., : 30 * hop]
+    seen.clear()
+    windowed = decode_latents_in_windows(
+        decode, latents, hop_length=hop, needed_samples=30 * hop - 1, window_frames=8, margin_frames=2
+    )
+    assert torch.allclose(windowed, whole)
+    assert max(seen) <= 12

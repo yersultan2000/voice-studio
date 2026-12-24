@@ -238,16 +238,24 @@ def _cosine_silhouette_score(dist_matrix: np.ndarray, labels: np.ndarray) -> flo
     return float(np.mean(scores)) if scores else -1.0
 
 
+# Нейросетевые эмбеддинги ECAPA на коротких фразах (1–3,5 с) дают для одного голоса сходство 0,3–0,75,
+# для разных 0,0–0,4. Порог подобран на настоящих весах; для спектрального дескриптора он не подходит.
+NEURAL_ONE_SPEAKER_LINK_SIM = 0.30
+
+
 def cluster_speaker_embeddings(
     embeddings: np.ndarray,
     *,
     num_speakers: int | None = None,
     max_speakers: int = 6,
     single_speaker_sim_threshold: float = 0.78,
+    one_speaker_link_sim: float | None = None,
 ) -> list[int]:
     """
     Кластеризует L2-нормированные голосовые эмбеддинги (N, D) по косинусному расстоянию.
     Возвращает индексы дикторов `0 .. K-1`, перенумерованные в хронологическом порядке первого появления.
+    `one_speaker_link_sim`: для нейросетевых эмбеддингов запись считается монологом, если две самые
+    далёкие группы фраз в среднем похожи не меньше этого значения.
     """
     embs = np.asarray(embeddings, dtype=np.float32)
     if embs.ndim != 2 or embs.shape[0] == 0:
@@ -274,7 +282,11 @@ def cluster_speaker_embeddings(
         # Автоопределение числа говорящих: сначала проверяем гипотезу одного диктора (монолог)
         tri_u = sim_mat[np.triu_indices(n, k=1)]
         p15_sim = float(np.percentile(tri_u, 15)) if tri_u.size > 0 else 1.0
-        if p15_sim >= single_speaker_sim_threshold:
+        if one_speaker_link_sim is not None:
+            if 1.0 - float(z_mat[-1, 2]) >= one_speaker_link_sim:
+                return [0] * n
+            single_speaker_sim_threshold = one_speaker_link_sim
+        elif p15_sim >= single_speaker_sim_threshold:
             return [0] * n
 
         best_k = 1
@@ -432,7 +444,8 @@ def diarize_transcription(
                     slice_paths.append(p)
                 embs = embed_fn(slice_paths)
 
-        if embs is None or embs.size == 0 or embs.shape[0] != len(windows):
+        neural = embs is not None and embs.size > 0 and embs.shape[0] == len(windows)
+        if not neural:
             vecs: list[np.ndarray] = []
             for win in windows:
                 center = 0.5 * (win.start + win.end)
@@ -446,6 +459,7 @@ def diarize_transcription(
             embs,
             num_speakers=num_speakers,
             max_speakers=max_speakers,
+            one_speaker_link_sim=NEURAL_ONE_SPEAKER_LINK_SIM if neural else None,
         )
         win_labels = _smooth_short_flips(win_labels, windows)
 

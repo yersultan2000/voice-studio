@@ -491,3 +491,21 @@ def test_stage3_gradio_ui_builds_cleanly(tmp_path: Path) -> None:
     svc = StudioTTSService(config=cfg, register_default_adapters=False)
     app = build_gradio_app(svc)
     assert app is not None
+
+
+def test_neural_embeddings_keep_one_real_voice_as_one_speaker() -> None:
+    """ECAPA даёт одному голосу на коротких фразах сходство около 0,5: монолог нельзя дробить."""
+    from voice_studio.stt.diarizer import NEURAL_ONE_SPEAKER_LINK_SIM
+
+    def voice_phrases(axis: int, first: int, count: int) -> np.ndarray:
+        rows = np.zeros((count, 32), dtype=np.float32)
+        rows[:, axis] = np.sqrt(0.5)
+        rows[np.arange(count), first + np.arange(count)] = np.sqrt(0.5)
+        return rows
+
+    one = voice_phrases(0, 2, 5)
+    two = np.vstack([one, voice_phrases(1, 10, 5)])
+    limit = {"one_speaker_link_sim": NEURAL_ONE_SPEAKER_LINK_SIM}
+    assert cluster_speaker_embeddings(one, **limit) == [0] * 5
+    assert cluster_speaker_embeddings(one[:2], **limit) == [0, 0]
+    assert cluster_speaker_embeddings(two, **limit) == [0] * 5 + [1] * 5
