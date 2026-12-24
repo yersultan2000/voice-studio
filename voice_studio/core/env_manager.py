@@ -146,6 +146,19 @@ ENV_SPECS: dict[str, IsolatedEnvSpec] = {
             "demucs==4.1.0",
         ),
     ),
+    "llm_translate": IsolatedEnvSpec(
+        name="llm_translate",
+        title="Qwen3-4B-Instruct-2507 (перевод дубляжа с укладкой, Apache-2.0)",
+        probe_module="transformers",
+        deps_packages=(
+            "transformers>=4.51.0,<5.0.0",
+            "accelerate>=1.2.0",
+            "huggingface_hub>=0.26.0,<1.0.0",
+            "tokenizers>=0.21.0",
+            "safetensors>=0.4.5",
+            "sentencepiece>=0.2.0",
+        ),
+    ),
 }
 
 

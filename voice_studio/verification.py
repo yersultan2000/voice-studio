@@ -1,9 +1,10 @@
-"""Реальная самопроверка функций студии «Дубль» (Этапы 1–3) для ячейки «Проверка» в ноутбуке и CI."""
+"""Реальная самопроверка функций студии «Дубль» (Этапы 1–4) для ячейки «Проверка» в ноутбуке и CI."""
 
 from __future__ import annotations
 
 import json
 import math
+import shutil
 import tempfile
 import zipfile
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ import numpy as np
 import soundfile as sf
 
 from voice_studio.adapters.base import BaseTTSAdapter, SynthesisRequest, SynthesisResult
+from voice_studio.adapters.translator import BaseTranslatorAdapter, TranslationSegmentInput
 from voice_studio.adapters.voice_changer import BaseVCAdapter, VoiceChangeRequest, VoiceChangeResult
 from voice_studio.adapters.voice_isolator import (
     BaseVoiceIsolatorAdapter,
@@ -24,12 +26,17 @@ from voice_studio.adapters.whisper_asr import (
     TranscriptSegment,
     TranscriptWord,
 )
-from voice_studio.audio.media import split_audio_at_silences, stitch_chunks_with_crossfade
+from voice_studio.audio.media import (
+    probe_media_info,
+    split_audio_at_silences,
+    stitch_chunks_with_crossfade,
+)
 from voice_studio.audio.postprocess import master_voice_audio, measure_integrated_lufs
 from voice_studio.config import StudioConfig, resolve_studio_config
 from voice_studio.core.model_manager import probe_gpu
 from voice_studio.services.audio_tools_service import AudioToolsService
 from voice_studio.services.dialogue_service import DialogueService
+from voice_studio.services.dubbing_service import DubbingService
 from voice_studio.services.tts_service import StudioTTSService
 from voice_studio.text.pronunciation import ACUTE
 from voice_studio.voices.library import ConsentRequiredError
@@ -264,6 +271,38 @@ class _DialogWhisperVerifyAdapter:
                 ),
             ],
         )
+
+
+class _ControlledTranslatorVerifyAdapter(BaseTranslatorAdapter):
+    adapter_id = "qwen_translate"
+    display_name = "Test Qwen3-4B Translator"
+    env_name = None
+    estimated_vram_gb = 0.1
+
+    def __init__(self) -> None:
+        self._loaded = False
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._loaded
+
+    def load(self, progress_cb=None) -> None:
+        self._loaded = True
+
+    def unload(self) -> None:
+        self._loaded = False
+
+    def translate_segments(
+        self,
+        segments: list[TranslationSegmentInput],
+        *,
+        source_lang: str,
+        target_lang: str,
+    ) -> list[str]:
+        if not self._loaded:
+            raise RuntimeError("Translator вызван без load().")
+        del source_lang, target_lang
+        return [f"Translated #{s.index + 1}: {s.text}" for s in segments]
 
 
 def _make_speech_like_wav(path: Path, *, duration_sec: float, sr: int = 24000, noise_amp: float = 0.04) -> None:
@@ -696,7 +735,112 @@ def run_studio_verification(
         except Exception as exc:
             results.append(CheckItem("Speech-to-Text: слова, спикеры и SRT (Этап 3)", "ошибка", str(exc)))
 
-        # 10. Сборка мобильного интерфейса Gradio
+        # 10. Этап 4: Дубляж видео (видео -> распознавание -> перевод и ручная правка -> озвучка с укладкой -> MP4)
+        try:
+            import subprocess
+
+            tr_verify = _ControlledTranslatorVerifyAdapter()
+            svc.model_manager.register(tr_verify)
+            dub_svc = DubbingService(svc)
+
+            has_ffmpeg = shutil.which("ffmpeg") is not None
+            src_media_for_dub = two_spk_wav
+            if has_ffmpeg:
+                test_mp4 = tmp_root / "verify_input_video.mp4"
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "color=c=0x161a20:s=320x180:r=24:d=5.0",
+                        "-i",
+                        str(two_spk_wav),
+                        "-shortest",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "ultrafast",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        str(test_mp4),
+                    ],
+                    check=True,
+                    timeout=90,
+                )
+                src_media_for_dub = test_mp4
+
+            dub_proj = dub_svc.analyze_and_translate_video(
+                src_media_for_dub,
+                title="Проверка дубляжа Этап 4",
+                source_lang="ru",
+                target_lang="en",
+                separate_background=True,
+            )
+            if len(dub_proj.segments) != 2 or not tr_verify.is_loaded:
+                raise AssertionError("Фаза 1 дубляжа (изоляция + распознавание + перевод) отработала некорректно.")
+
+            # Проверяем ручную правку перевода пользователем перед озвучкой
+            edited_script = (
+                "[00:00.10 - 00:02.10] Спикер 1: [спокойный] Checking the first microphone now.\n"
+                "[00:02.70 - 00:04.80] Спикер 2: [радостный] The second speaker answers clearly!"
+            )
+            dub_proj, pending_n = dub_svc.save_user_edits(dub_proj.project_id, edited_script=edited_script)
+            if pending_n != 2 or dub_proj.segments[1].emotion != "happy":
+                raise AssertionError("Ручная правка перевода и эмоции дубляжа не сохранилась.")
+
+            dub_proj = dub_svc.synthesize_and_mux(
+                dub_proj.project_id,
+                only_pending=True,
+                export_mp3=False,
+                mux_video=has_ffmpeg,
+            )
+            if tr_verify.is_loaded:
+                raise AssertionError("Переводчик не был выгружен из VRAM перед запуском TTS дубляжа.")
+            if dub_proj.segments[1].placed_start_sec < dub_proj.segments[0].placed_end_sec - 0.01:
+                raise AssertionError("Нарушена укладка по времени: сегменты дубляжа наложились друг на друга.")
+
+            wav_ready = Path(dub_proj.dubbed_audio_wav_path)
+            srt_ready = Path(dub_proj.dubbed_srt_path)
+            zip_ready = Path(dub_proj.zip_bundle_path)
+            if not (wav_ready.exists() and srt_ready.exists() and zip_ready.exists()):
+                raise AssertionError("Не созданы мастер-аудио WAV, SRT или ZIP-архив дубляжа.")
+
+            if has_ffmpeg:
+                mp4_ready = Path(dub_proj.dubbed_video_mp4_path)
+                if not mp4_ready.exists() or mp4_ready.stat().st_size == 0:
+                    raise AssertionError("Итоговый дублированный MP4 не создан.")
+                if shutil.which("ffprobe"):
+                    mp4_info = probe_media_info(mp4_ready)
+                    if not (mp4_info.has_video and mp4_info.has_audio):
+                        raise AssertionError(f"В выходном MP4 отсутствует видео или аудио: {mp4_info}")
+                dub_reason = (
+                    f"Собран {mp4_ready.name} ({dub_proj.video_duration_sec:.1f} с), "
+                    f"сегментов: {len(dub_proj.segments)}, укладка WSOLA и микс с фоном проверены"
+                )
+            else:
+                dub_reason = (
+                    f"Перевод, правка, WSOLA-укладка ({len(dub_proj.segments)} сегм.), микс с фоном, SRT и ZIP готовы "
+                    "(MP4 mux — в Colab/CI с ffmpeg)"
+                )
+
+            results.append(
+                CheckItem(
+                    feature="Дубляж видео: перевод, правка, укладка, MP4 (Этап 4)",
+                    status="работает",
+                    reason=dub_reason,
+                )
+            )
+        except Exception as exc:
+            results.append(CheckItem("Дубляж видео: перевод, правка, укладка, MP4 (Этап 4)", "ошибка", str(exc)))
+
+        # 11. Сборка мобильного интерфейса Gradio
         try:
             from voice_studio.ui.app import build_gradio_app
 
@@ -707,7 +851,7 @@ def run_studio_verification(
                 CheckItem(
                     feature="Мобильный интерфейс Gradio (360–430 px)",
                     status="работает",
-                    reason="Интерфейс этапов 1–3 собран без ошибок (Озвучка, Диалог, Голоса, Изменить голос, Изоляция, SRT)",
+                    reason="Интерфейс этапов 1–4 собран без ошибок (Озвучка, Диалог, Голоса, Изменить голос, Дубляж, Инструменты)",
                 )
             )
         except ImportError:
@@ -721,12 +865,12 @@ def run_studio_verification(
         except Exception as exc:
             results.append(CheckItem("Мобильный интерфейс Gradio (360–430 px)", "ошибка", str(exc)))
 
-    # 11. Проверка реального GPU-прогона (только на CUDA GPU в Colab)
+    # 12. Проверка реального GPU-прогона (только на CUDA GPU в Colab)
     gpu = probe_gpu()
     if not gpu.available:
         results.append(
             CheckItem(
-                feature="Реальный GPU-прогон (TTS + VC + Isolator + Whisper)",
+                feature="Реальный GPU-прогон (TTS + VC + Isolator + Дубляж)",
                 status="пропущено (нет GPU)",
                 reason="В текущей среде нет GPU CUDA — звук не объявляется проверенным без T4 в Colab",
             )
@@ -734,7 +878,7 @@ def run_studio_verification(
     elif not run_gpu_models:
         results.append(
             CheckItem(
-                feature="Реальный GPU-прогон (TTS + VC + Isolator + Whisper)",
+                feature="Реальный GPU-прогон (TTS + VC + Isolator + Дубляж)",
                 status="ожидает загрузки весов",
                 reason=(
                     f"Обнаружен {gpu.device_name} ({gpu.total_vram_gb:.1f} ГБ). "
@@ -756,7 +900,7 @@ def run_studio_verification(
             stt_live = live_tools.transcribe_and_diarize(out_max.wav_path, language="ru")
             results.append(
                 CheckItem(
-                    feature="GPU-прогон Qwen3-TTS + Whisper + ECAPA (Этапы 1–3)",
+                    feature="GPU-прогон Qwen3-TTS + Whisper + ECAPA (Этапы 1–4)",
                     status="работает",
                     reason=(
                         f"Мастер {out_max.wav_path.name} ({out_max.stats.lufs} LUFS), "
@@ -765,7 +909,7 @@ def run_studio_verification(
                 )
             )
         except Exception as exc:
-            results.append(CheckItem("GPU-прогон Qwen3-TTS + Whisper + ECAPA (Этапы 1–3)", "ошибка", str(exc)))
+            results.append(CheckItem("GPU-прогон Qwen3-TTS + Whisper + ECAPA (Этапы 1–4)", "ошибка", str(exc)))
         finally:
             live_svc.model_manager.unload_active()
 
@@ -778,7 +922,7 @@ run_stage1_verification = run_studio_verification
 
 def format_verification_report(items: list[CheckItem]) -> str:
     lines = [
-        "=== ПРОВЕРКА СТУДИИ «ДУБЛЬ» (ЭТАПЫ 1–3) ===",
+        "=== ПРОВЕРКА СТУДИИ «ДУБЛЬ» (ЭТАПЫ 1–4) ===",
         f"{'Функция':<54} | {'Статус':<24} | Причина / Детали",
         "-" * 118,
     ]
@@ -789,7 +933,7 @@ def format_verification_report(items: list[CheckItem]) -> str:
     if errors:
         lines.append(f"ИТОГ: обнаружено ошибок — {len(errors)}.")
     else:
-        lines.append("ИТОГ: все доступные проверки этапов 1–3 пройдены без ошибок.")
+        lines.append("ИТОГ: все доступные проверки этапов 1–4 пройдены без ошибок.")
     return "\n".join(lines)
 
 

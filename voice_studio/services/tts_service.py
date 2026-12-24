@@ -19,6 +19,7 @@ from voice_studio.adapters.qwen_tts import (
     Qwen3TTSVoiceDesignAdapter,
 )
 from voice_studio.adapters.speaker_sim import SpeakerSimilarityAdapter
+from voice_studio.adapters.translator import Qwen3DubbingTranslatorAdapter
 from voice_studio.adapters.voice_changer import ChatterboxVCAdapter, OpenVoiceV2VCAdapter
 from voice_studio.adapters.voice_isolator import (
     DemucsV4IsolatorAdapter,
@@ -115,6 +116,7 @@ class StudioTTSService:
             OpenVoiceV2VCAdapter(self.env_manager, self.config.cache_dir),
             MelBandRoFormerIsolatorAdapter(self.env_manager, self.config.cache_dir),
             DemucsV4IsolatorAdapter(self.env_manager, self.config.cache_dir),
+            Qwen3DubbingTranslatorAdapter(self.env_manager, self.config.cache_dir),
         )
         for adapter in defaults:
             if adapter.adapter_id not in existing:

@@ -12,9 +12,11 @@ from voice_studio.adapters.base import VoiceDesignCandidate
 from voice_studio.audio.postprocess import export_audio
 from voice_studio.dialogue.parser import extract_characters, parse_dialogue_script
 from voice_studio.dialogue.project import DialogueProject
+from voice_studio.dubbing.project import DubbingProject
 from voice_studio.quality.take_selector import TakeCandidate
 from voice_studio.services.audio_tools_service import AudioToolsService
 from voice_studio.services.dialogue_service import DialogueService
+from voice_studio.services.dubbing_service import DubbingService
 from voice_studio.services.tts_service import StudioTTSService
 from voice_studio.ui.theme import STUDIO_CSS
 from voice_studio.voices.library import (
@@ -187,6 +189,31 @@ def _format_takes_diagnostics(takes: list[TakeCandidate] | None) -> str:
     return "\n".join(rows)
 
 
+def _format_dubbing_project_options(dub_service: DubbingService) -> list[tuple[str, str]]:
+    projs = dub_service.store.list_projects(limit=30)
+    return [
+        (
+            f"{p.title[:24]} ({p.completed_segments_count}/{len(p.segments)} сегм.)",
+            p.project_id,
+        )
+        for p in projs
+    ]
+
+
+def _format_dubbing_segment_choices(project: DubbingProject) -> list[tuple[str, int]]:
+    out: list[tuple[str, int]] = []
+    for seg in project.segments:
+        emo_ru = EMOTION_LABELS_RU.get(seg.emotion, seg.emotion)
+        mark = f"готово x{seg.speed_ratio:.2f}" if seg.is_ready else "ожидает"
+        out.append(
+            (
+                f"#{seg.segment_index + 1} [{mark}] {seg.speaker} ({emo_ru}): {seg.translated_text[:28]}",
+                seg.segment_index,
+            )
+        )
+    return out
+
+
 def build_gradio_app(service: StudioTTSService | None = None) -> Any:
     """Создаёт одноколоночное приложение Gradio для мобильного экрана 360–430 px."""
     import os
@@ -197,6 +224,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
     svc = service or StudioTTSService()
     dlg = DialogueService(svc)
     tools = AudioToolsService(svc)
+    dub = DubbingService(svc)
 
     blocks_kwargs: dict[str, Any] = {"title": "ДУБЛЬ — Студия речевого монтажа"}
     if "analytics_enabled" in inspect.signature(gr.Blocks.__init__).parameters:
@@ -211,6 +239,8 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
         dlg_project_id_state = gr.State("")
         dlg_char_map_state = gr.State({})
         stt_dialogue_script_state = gr.State("")
+        dub_project_id_state = gr.State("")
+        dub_spk_map_state = gr.State({})
 
         gr.HTML(
             '<div class="dubl-header">'
@@ -678,15 +708,177 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     visible=False,
                 )
 
-            # 5. ДУБЛЯЖ (Этап 4)
+            # 5. ДУБЛЯЖ (Этап 4 — полная реализация)
             with gr.Tab("Дубляж"):
-                gr.HTML(
-                    '<div class="dubl-stage-note">'
-                    "<strong>Этап 4 — Полный конвейер дубляжа видео</strong><br>"
-                    "Распознавание видео, редактируемый перевод с укладкой по времени и сборка готового видео "
-                    "подключаются на этапе 4."
-                    "</div>"
+                with gr.Accordion("Проекты дубляжа на Google Диске", open=False):
+                    dub_saved_projects = gr.Dropdown(
+                        choices=_format_dubbing_project_options(dub),
+                        label="Сохранённые проекты дубляжа",
+                    )
+                    btn_dub_load_proj = gr.Button("Загрузить проект дубляжа", variant="secondary")
+                    btn_dub_refresh_projs = gr.Button("Обновить список проектов дубляжа", variant="secondary")
+
+                dub_title = gr.Textbox(
+                    label="Название проекта дубляжа",
+                    value="Дубляж видео 1",
                 )
+                dub_video_in = gr.Video(
+                    label="Исходное видео (MP4 / MOV / WEBM)",
+                )
+                dub_file_in = gr.File(
+                    label="Или загрузите видео/аудиофайл из файлов телефона (MP4 / MKV / MOV / M4A / WAV)",
+                )
+                dub_src_lang = gr.Dropdown(
+                    choices=LANGUAGE_CHOICES,
+                    value="auto",
+                    label="Язык оригинала",
+                )
+                dub_tgt_lang = gr.Dropdown(
+                    choices=[("Русский", "ru"), ("Английский", "en")],
+                    value="ru",
+                    label="Целевой язык дубляжа",
+                )
+                dub_speakers_count = gr.Dropdown(
+                    choices=SPEAKER_COUNT_CHOICES,
+                    value=0,
+                    label="Разделение по говорящим в видео",
+                )
+                dub_sep_bg = gr.Checkbox(
+                    value=True,
+                    label="Отделить оригинальную музыку и эффекты от речи (Mel-Band-RoFormer)",
+                )
+                btn_dub_analyze = gr.Button(
+                    "Шаг 1. Распознать видео и подготовить перевод",
+                    variant="primary",
+                )
+                dub_status = gr.HTML("")
+
+                with gr.Accordion("Распознанный оригинал и длительность слотов (справка)", open=False):
+                    dub_orig_ref = gr.Textbox(
+                        lines=5,
+                        label="Оригинальные фразы и таймкоды",
+                        interactive=False,
+                    )
+
+                dub_script_editor = gr.Textbox(
+                    lines=8,
+                    label="Перевод для озвучки (исправьте любой текст, спикера или тег эмоции [злой])",
+                    placeholder="[00:01.10 - 00:03.80] Спикер 1: [спокойный] Здесь появится перевод реплик для правки...",
+                )
+
+                dub_spk_select = gr.Dropdown(
+                    choices=[],
+                    label="Спикер видео",
+                )
+                dub_spk_voice = gr.Dropdown(
+                    choices=initial_voices,
+                    value=default_voice_val,
+                    label="Голос выбранного спикера",
+                )
+                btn_dub_assign_voice = gr.Button("Закрепить голос за спикером", variant="secondary")
+                dub_spk_summary = gr.Textbox(
+                    lines=3,
+                    label="Назначенные голоса спикеров",
+                    interactive=False,
+                )
+                btn_dub_save_edits = gr.Button("Сохранить правки перевода и голоса", variant="secondary")
+
+                dub_engine = gr.Dropdown(
+                    choices=ENGINE_CHOICES,
+                    value="qwen_custom",
+                    label="Движок синтеза дубляжа",
+                )
+                dub_quality = gr.Radio(
+                    choices=QUALITY_MODE_CHOICES,
+                    value="fast",
+                    label="Режим качества озвучки",
+                )
+
+                with gr.Accordion("Сведение с оригинальным фоном и экспорт", open=False):
+                    dub_bg_gain = gr.Slider(
+                        minimum=-18.0,
+                        maximum=3.0,
+                        value=-2.0,
+                        step=0.5,
+                        label="Громкость фоновой музыки и интершума (дБ)",
+                    )
+                    dub_duck_db = gr.Slider(
+                        minimum=0.0,
+                        maximum=18.0,
+                        value=6.5,
+                        step=0.5,
+                        label="Приглушение фона во время речи — ducking (дБ)",
+                    )
+                    dub_export_mp3 = gr.Checkbox(
+                        value=True,
+                        label="Экспортировать также MP3 звуковой дорожки",
+                    )
+
+                btn_dub_render = gr.Button(
+                    "Шаг 2. Озвучить с подгонкой по времени и собрать видео MP4",
+                    variant="primary",
+                )
+                dub_video_out = gr.Video(
+                    label="Готовое дублированное видео (MP4)",
+                )
+                dub_audio_out = gr.Audio(
+                    label="Сведённая дорожка дубляжа с фоном (WAV)",
+                    type="filepath",
+                )
+
+                with gr.Accordion("Скачать файлы дубляжа (MP4 / WAV / MP3 / SRT / ZIP)", open=False):
+                    dub_out_mp4 = gr.File(label="Скачать готовое видео (MP4)")
+                    dub_out_wav = gr.File(label="Скачать сведённый звук (WAV)")
+                    dub_out_mp3 = gr.File(label="Скачать сведённый звук (MP3)")
+                    dub_out_srt = gr.File(label="Скачать переведённые субтитры (SRT)")
+                    dub_out_orig_srt = gr.File(label="Скачать субтитры оригинала (SRT)")
+                    dub_out_zip = gr.File(label="Скачать полный монтажный архив дубляжа (ZIP)")
+
+                with gr.Accordion("Перегенерация одного сегмента и выбор дубля (1–4)", open=False):
+                    dub_seg_picker = gr.Dropdown(
+                        choices=[],
+                        label="Выберите сегмент дубляжа",
+                    )
+                    dub_seg_tr_edit = gr.Textbox(
+                        lines=2,
+                        label="Перевод выбранного сегмента",
+                    )
+                    dub_seg_emo_edit = gr.Dropdown(
+                        choices=EMOTION_DROPDOWN_CHOICES,
+                        value="calm",
+                        label="Эмоция сегмента",
+                    )
+                    dub_seg_regen_mode = gr.Radio(
+                        choices=QUALITY_MODE_CHOICES,
+                        value="fast",
+                        label="Режим перегенерации этого сегмента",
+                    )
+                    btn_dub_regen_one = gr.Button(
+                        "Перегенерировать только этот сегмент и обновить MP4",
+                        variant="primary",
+                    )
+                    dub_seg_fitted_player = gr.Audio(
+                        label="Уложенная по таймкоду реплика сегмента",
+                        type="filepath",
+                    )
+                    dub_seg_takes_info = gr.Textbox(
+                        lines=4,
+                        label="Дубли сегмента (проверка Whisper и сходство)",
+                        interactive=False,
+                    )
+                    dub_take_p1 = gr.Audio(label="Сегмент — Дубль 1", type="filepath")
+                    dub_take_p2 = gr.Audio(label="Сегмент — Дубль 2", type="filepath")
+                    dub_take_p3 = gr.Audio(label="Сегмент — Дубль 3", type="filepath")
+                    dub_take_p4 = gr.Audio(label="Сегмент — Дубль 4", type="filepath")
+                    dub_take_pick_radio = gr.Radio(
+                        choices=[("Дубль 1", 1), ("Дубль 2", 2), ("Дубль 3", 3), ("Дубль 4", 4)],
+                        value=1,
+                        label="Активный дубль сегмента",
+                    )
+                    btn_dub_apply_take = gr.Button(
+                        "Подставить выбранный дубль в видео MP4",
+                        variant="secondary",
+                    )
 
             # 6. ЗВУКИ И МУЗЫКА (Этап 5)
             with gr.Tab("Звуки и музыка"):
@@ -1554,7 +1746,8 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             denoise_val: bool,
             consent_val: bool,
             curr_engine: str,
-        ) -> tuple[str, str | None, Any, Any, Any, Any, Any, str]:
+            curr_dub_engine: str,
+        ) -> tuple[str, str | None, Any, Any, Any, Any, Any, Any, str]:
             try:
                 if not audio_path:
                     raise ValueError("Загрузите или запишите образец голоса длительностью 5–30 секунд.")
@@ -1573,6 +1766,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     f"снижение шума: {report.noise_reduction_db:.1f} дБ."
                 )
                 eng_choices = _voice_choices(svc, curr_engine)
+                dub_choices = _voice_choices(svc, curr_dub_engine)
                 all_c = _voice_choices(svc, None)
                 custom_c = _custom_voice_choices(svc)
                 return (
@@ -1583,6 +1777,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     gr.update(choices=custom_c, value=profile.voice_id),
                     gr.update(choices=eng_choices),
                     gr.update(choices=all_c, value=profile.voice_id),
+                    gr.update(choices=dub_choices, value=profile.voice_id),
                     _format_telemetry_html(svc),
                 )
             except ConsentRequiredError as exc:
@@ -1594,12 +1789,14 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     gr.update(),
                     gr.update(),
                     gr.update(),
+                    gr.update(),
                     _format_telemetry_html(svc),
                 )
             except Exception as exc:
                 return (
                     _status_html(f"Не удалось клонировать голос: {exc}", is_error=True),
                     None,
+                    gr.update(),
                     gr.update(),
                     gr.update(),
                     gr.update(),
@@ -1618,6 +1815,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 clone_denoise,
                 clone_consent,
                 tts_engine,
+                dub_engine,
             ],
             outputs=[
                 clone_status,
@@ -1627,6 +1825,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 emo_voice_dropdown,
                 dlg_char_voice,
                 vc_target_voice,
+                dub_spk_voice,
                 telemetry_box,
             ],
         )
@@ -1681,7 +1880,8 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             save_name_val: str,
             lang_val: str,
             curr_engine: str,
-        ) -> tuple[str, Any, Any, Any, Any, Any, Any]:
+            curr_dub_engine: str,
+        ) -> tuple[str, Any, Any, Any, Any, Any, Any, Any]:
             try:
                 if not cands:
                     raise ValueError("Сначала сгенерируйте 3 варианта голоса.")
@@ -1693,6 +1893,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     language=lang_val,
                 )
                 eng_c = _voice_choices(svc, curr_engine)
+                dub_c = _voice_choices(svc, curr_dub_engine)
                 all_c = _voice_choices(svc, None)
                 custom_c = _custom_voice_choices(svc)
                 return (
@@ -1704,6 +1905,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     gr.update(choices=custom_c, value=profile.voice_id),
                     gr.update(choices=eng_c),
                     gr.update(choices=all_c, value=profile.voice_id),
+                    gr.update(choices=dub_c, value=profile.voice_id),
                     gr.update(choices=_format_history_options(svc)),
                 )
             except Exception as exc:
@@ -1715,11 +1917,12 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     gr.update(),
                     gr.update(),
                     gr.update(),
+                    gr.update(),
                 )
 
         btn_design_save.click(
             _on_design_save,
-            inputs=[design_candidates_state, design_pick, design_save_name, design_lang, tts_engine],
+            inputs=[design_candidates_state, design_pick, design_save_name, design_lang, tts_engine, dub_engine],
             outputs=[
                 design_status,
                 tts_voice,
@@ -1727,6 +1930,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 emo_voice_dropdown,
                 dlg_char_voice,
                 vc_target_voice,
+                dub_spk_voice,
                 hist_dropdown,
             ],
         )
@@ -1749,9 +1953,10 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
 
         lib_dropdown.change(_on_lib_inspect, inputs=[lib_dropdown], outputs=[lib_info, lib_ref_player])
 
-        def _on_lib_refresh(curr_engine: str) -> tuple[Any, Any, Any, Any, Any, str]:
+        def _on_lib_refresh(curr_engine: str, curr_dub_engine: str) -> tuple[Any, Any, Any, Any, Any, Any, str]:
             all_c = _voice_choices(svc, None)
             eng_c = _voice_choices(svc, curr_engine)
+            dub_c = _voice_choices(svc, curr_dub_engine)
             custom_c = _custom_voice_choices(svc)
             return (
                 gr.update(choices=all_c, value=all_c[0][1] if all_c else None),
@@ -1759,22 +1964,36 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 gr.update(choices=custom_c, value=custom_c[0][1] if custom_c else None),
                 gr.update(choices=eng_c),
                 gr.update(choices=all_c, value=all_c[0][1] if all_c else None),
+                gr.update(choices=dub_c, value=dub_c[0][1] if dub_c else None),
                 _status_html(f"Список обновлён: всего голосов {len(all_c)}."),
             )
 
         btn_lib_refresh.click(
             _on_lib_refresh,
-            inputs=[tts_engine],
-            outputs=[lib_dropdown, tts_voice, emo_voice_dropdown, dlg_char_voice, vc_target_voice, lib_status],
+            inputs=[tts_engine, dub_engine],
+            outputs=[
+                lib_dropdown,
+                tts_voice,
+                emo_voice_dropdown,
+                dlg_char_voice,
+                vc_target_voice,
+                dub_spk_voice,
+                lib_status,
+            ],
         )
 
-        def _on_lib_delete(voice_val: str | None, curr_engine: str) -> tuple[Any, Any, Any, Any, Any, str]:
+        def _on_lib_delete(
+            voice_val: str | None,
+            curr_engine: str,
+            curr_dub_engine: str,
+        ) -> tuple[Any, Any, Any, Any, Any, Any, str]:
             try:
                 if not voice_val:
                     raise ValueError("Выберите голос для удаления.")
                 svc.voices.delete_voice(voice_val)
                 all_c = _voice_choices(svc, None)
                 eng_c = _voice_choices(svc, curr_engine)
+                dub_c = _voice_choices(svc, curr_dub_engine)
                 custom_c = _custom_voice_choices(svc)
                 return (
                     gr.update(choices=all_c, value=all_c[0][1] if all_c else None),
@@ -1782,10 +2001,12 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     gr.update(choices=custom_c, value=custom_c[0][1] if custom_c else None),
                     gr.update(choices=eng_c),
                     gr.update(choices=all_c, value=all_c[0][1] if all_c else None),
+                    gr.update(choices=dub_c, value=dub_c[0][1] if dub_c else None),
                     _status_html("Пользовательский голос удалён с диска."),
                 )
             except Exception as exc:
                 return (
+                    gr.update(),
                     gr.update(),
                     gr.update(),
                     gr.update(),
@@ -1796,8 +2017,16 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
 
         btn_lib_delete.click(
             _on_lib_delete,
-            inputs=[lib_dropdown, tts_engine],
-            outputs=[lib_dropdown, tts_voice, emo_voice_dropdown, dlg_char_voice, vc_target_voice, lib_status],
+            inputs=[lib_dropdown, tts_engine, dub_engine],
+            outputs=[
+                lib_dropdown,
+                tts_voice,
+                emo_voice_dropdown,
+                dlg_char_voice,
+                vc_target_voice,
+                dub_spk_voice,
+                lib_status,
+            ],
         )
 
         # --- Обработчики ЭТАПА 3 (VOICE CHANGER, VOICE ISOLATOR, SPEECH-TO-TEXT + SRT) ---
@@ -2043,6 +2272,474 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             _on_stt_to_dialogue,
             inputs=[stt_dialogue_script_state],
             outputs=[dlg_script, stt_status],
+        )
+
+        # --- Обработчики ЭТАПА 4 (ДУБЛЯЖ ВИДЕО) ---
+
+        def _on_dub_engine_change(eng_val: str) -> Any:
+            choices = _voice_choices(svc, eng_val)
+            return gr.update(choices=choices, value=choices[0][1] if choices else None)
+
+        dub_engine.change(_on_dub_engine_change, inputs=[dub_engine], outputs=[dub_spk_voice])
+
+        def _unpack_dubbing_project_ui(proj: DubbingProject) -> tuple[Any, ...]:
+            speakers = list(dict.fromkeys(s.speaker for s in proj.segments))
+            first_spk = speakers[0] if speakers else None
+            first_voice = proj.speaker_voices.get(first_spk, default_voice_val) if first_spk else default_voice_val
+            seg_choices = _format_dubbing_segment_choices(proj)
+            first_seg = proj.segments[0] if proj.segments else None
+
+            mp4_p = proj.dubbed_video_mp4_path if (proj.dubbed_video_mp4_path and Path(proj.dubbed_video_mp4_path).exists()) else None
+            wav_p = proj.dubbed_audio_wav_path if (proj.dubbed_audio_wav_path and Path(proj.dubbed_audio_wav_path).exists()) else None
+            mp3_p = proj.dubbed_audio_mp3_path if (proj.dubbed_audio_mp3_path and Path(proj.dubbed_audio_mp3_path).exists()) else None
+            srt_p = proj.dubbed_srt_path if (proj.dubbed_srt_path and Path(proj.dubbed_srt_path).exists()) else None
+            orig_srt_p = proj.original_srt_path if (proj.original_srt_path and Path(proj.original_srt_path).exists()) else None
+            zip_p = proj.zip_bundle_path if (proj.zip_bundle_path and Path(proj.zip_bundle_path).exists()) else None
+
+            fitted_p = (
+                first_seg.fitted_wav_path
+                if (first_seg and first_seg.fitted_wav_path and Path(first_seg.fitted_wav_path).exists())
+                else None
+            )
+            p1, p2, p3, p4, sel_num = _unpack_take_players(first_seg.takes if first_seg else None)
+
+            return (
+                proj.project_id,
+                dict(proj.speaker_voices),
+                proj.title,
+                proj.to_original_reference_text(),
+                proj.to_editable_script(),
+                gr.update(choices=[(sp, sp) for sp in speakers], value=first_spk),
+                gr.update(value=first_voice),
+                _format_char_map_summary(svc, proj.speaker_voices),
+                proj.tts_engine,
+                proj.quality_mode,
+                mp4_p,
+                wav_p,
+                mp4_p,
+                wav_p,
+                mp3_p,
+                srt_p,
+                orig_srt_p,
+                zip_p,
+                gr.update(choices=seg_choices, value=0 if seg_choices else None),
+                first_seg.translated_text if first_seg else "",
+                first_seg.emotion if first_seg else "calm",
+                fitted_p,
+                _format_takes_diagnostics(first_seg.takes if first_seg else None),
+                p1,
+                p2,
+                p3,
+                p4,
+                sel_num,
+                gr.update(choices=_format_dubbing_project_options(dub), value=proj.project_id),
+            )
+
+        def _empty_dubbing_error_tuple(err_msg: str) -> tuple[Any, ...]:
+            return (
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                None,
+                "",
+                None,
+                None,
+                None,
+                None,
+                1,
+                gr.update(),
+                _status_html(err_msg, is_error=True),
+                _format_telemetry_html(svc),
+                gr.update(),
+            )
+
+        def _on_dub_analyze(
+            vid_path: str | None,
+            alt_file: Any,
+            title_val: str,
+            src_lang_val: str,
+            tgt_lang_val: str,
+            spk_cnt_val: int,
+            sep_bg_val: bool,
+            eng_val: str,
+            qual_val: str,
+            bg_gain_val: float,
+            duck_val: float,
+            progress: Any = gr.Progress(),
+        ) -> tuple[Any, ...]:
+            try:
+                src_media = _resolve_uploaded_media(vid_path, alt_file)
+                n_spk = int(spk_cnt_val) if int(spk_cnt_val) >= 1 else None
+                proj = dub.analyze_and_translate_video(
+                    src_media,
+                    title=title_val,
+                    source_lang=src_lang_val,
+                    target_lang=tgt_lang_val,
+                    num_speakers=n_spk,
+                    tts_engine=eng_val,
+                    quality_mode=qual_val,
+                    separate_background=bool(sep_bg_val),
+                    background_gain_db=float(bg_gain_val),
+                    ducking_db=-abs(float(duck_val)),
+                    progress_cb=lambda frac, desc: progress(frac, desc=desc),
+                )
+                msg = (
+                    f"Шаг 1 выполнен: распознано сегментов — {len(proj.segments)}, "
+                    f"спикеров — {len(proj.speaker_voices)}, исходный язык — {proj.source_lang.upper()}. "
+                    "Проверьте и при необходимости исправьте перевод ниже, затем нажмите «Шаг 2»."
+                )
+                return (
+                    *_unpack_dubbing_project_ui(proj),
+                    _status_html(msg),
+                    _format_telemetry_html(svc),
+                    gr.update(choices=_format_history_options(svc)),
+                )
+            except Exception as exc:
+                return _empty_dubbing_error_tuple(f"Ошибка подготовки дубляжа: {exc}")
+
+        _dub_full_outputs = [
+            dub_project_id_state,
+            dub_spk_map_state,
+            dub_title,
+            dub_orig_ref,
+            dub_script_editor,
+            dub_spk_select,
+            dub_spk_voice,
+            dub_spk_summary,
+            dub_engine,
+            dub_quality,
+            dub_video_out,
+            dub_audio_out,
+            dub_out_mp4,
+            dub_out_wav,
+            dub_out_mp3,
+            dub_out_srt,
+            dub_out_orig_srt,
+            dub_out_zip,
+            dub_seg_picker,
+            dub_seg_tr_edit,
+            dub_seg_emo_edit,
+            dub_seg_fitted_player,
+            dub_seg_takes_info,
+            dub_take_p1,
+            dub_take_p2,
+            dub_take_p3,
+            dub_take_p4,
+            dub_take_pick_radio,
+            dub_saved_projects,
+            dub_status,
+            telemetry_box,
+            hist_dropdown,
+        ]
+
+        btn_dub_analyze.click(
+            _on_dub_analyze,
+            inputs=[
+                dub_video_in,
+                dub_file_in,
+                dub_title,
+                dub_src_lang,
+                dub_tgt_lang,
+                dub_speakers_count,
+                dub_sep_bg,
+                dub_engine,
+                dub_quality,
+                dub_bg_gain,
+                dub_duck_db,
+            ],
+            outputs=_dub_full_outputs,
+        )
+
+        def _on_dub_assign_voice(
+            spk_name: str | None,
+            voice_id_val: str | None,
+            spk_map: dict[str, str],
+        ) -> tuple[dict[str, str], str, str]:
+            if not spk_name or not voice_id_val:
+                return spk_map, _format_char_map_summary(svc, spk_map), _status_html(
+                    "Выберите спикера и голос из списков.", is_error=True
+                )
+            updated = dict(spk_map or {})
+            updated[spk_name] = voice_id_val
+            return (
+                updated,
+                _format_char_map_summary(svc, updated),
+                _status_html(f"За спикером «{spk_name}» закреплён выбранный голос."),
+            )
+
+        btn_dub_assign_voice.click(
+            _on_dub_assign_voice,
+            inputs=[dub_spk_select, dub_spk_voice, dub_spk_map_state],
+            outputs=[dub_spk_map_state, dub_spk_summary, dub_status],
+        )
+
+        def _on_dub_save_edits(
+            proj_id: str,
+            edited_txt: str,
+            spk_map: dict[str, str],
+            eng_val: str,
+            qual_val: str,
+            bg_gain_val: float,
+            duck_val: float,
+        ) -> tuple[Any, ...]:
+            try:
+                if not proj_id:
+                    raise ValueError("Сначала выполните «Шаг 1» или загрузите сохранённый проект дубляжа.")
+                proj, pending_cnt = dub.save_user_edits(
+                    proj_id,
+                    edited_script=edited_txt,
+                    speaker_voices=spk_map,
+                    tts_engine=eng_val,
+                    quality_mode=qual_val,
+                    background_gain_db=float(bg_gain_val),
+                    ducking_db=-abs(float(duck_val)),
+                )
+                msg = (
+                    f"Правки перевода сохранены на Google Диск. "
+                    f"Ожидают озвучки: {pending_cnt} из {len(proj.segments)} сегментов."
+                )
+                return (
+                    *_unpack_dubbing_project_ui(proj),
+                    _status_html(msg),
+                    _format_telemetry_html(svc),
+                    gr.update(),
+                )
+            except Exception as exc:
+                return _empty_dubbing_error_tuple(f"Ошибка сохранения правок: {exc}")
+
+        btn_dub_save_edits.click(
+            _on_dub_save_edits,
+            inputs=[
+                dub_project_id_state,
+                dub_script_editor,
+                dub_spk_map_state,
+                dub_engine,
+                dub_quality,
+                dub_bg_gain,
+                dub_duck_db,
+            ],
+            outputs=_dub_full_outputs,
+        )
+
+        def _on_dub_render(
+            proj_id: str,
+            edited_txt: str,
+            spk_map: dict[str, str],
+            eng_val: str,
+            qual_val: str,
+            bg_gain_val: float,
+            duck_val: float,
+            mp3_val: bool,
+            progress: Any = gr.Progress(),
+        ) -> tuple[Any, ...]:
+            try:
+                if not proj_id:
+                    raise ValueError("Сначала выполните «Шаг 1. Распознать видео и подготовить перевод».")
+                dub.save_user_edits(
+                    proj_id,
+                    edited_script=edited_txt,
+                    speaker_voices=spk_map,
+                    tts_engine=eng_val,
+                    quality_mode=qual_val,
+                    background_gain_db=float(bg_gain_val),
+                    ducking_db=-abs(float(duck_val)),
+                )
+                proj = dub.synthesize_and_mux(
+                    proj_id,
+                    only_pending=True,
+                    export_mp3=bool(mp3_val),
+                    progress_cb=lambda frac, desc: progress(frac, desc=desc),
+                )
+                msg = (
+                    f"Готово! Дублированное видео MP4 собрано ({proj.video_duration_sec:.1f} сек, "
+                    f"сегментов: {len(proj.segments)}, все реплики подогнаны по таймкодам и сведены с фоном)."
+                )
+                return (
+                    *_unpack_dubbing_project_ui(proj),
+                    _status_html(msg),
+                    _format_telemetry_html(svc),
+                    gr.update(choices=_format_history_options(svc)),
+                )
+            except Exception as exc:
+                return _empty_dubbing_error_tuple(f"Ошибка озвучки и сборки видео: {exc}")
+
+        btn_dub_render.click(
+            _on_dub_render,
+            inputs=[
+                dub_project_id_state,
+                dub_script_editor,
+                dub_spk_map_state,
+                dub_engine,
+                dub_quality,
+                dub_bg_gain,
+                dub_duck_db,
+                dub_export_mp3,
+            ],
+            outputs=_dub_full_outputs,
+        )
+
+        def _on_dub_load_proj(saved_id: str | None) -> tuple[Any, ...]:
+            try:
+                if not saved_id:
+                    raise ValueError("Выберите проект дубляжа из списка.")
+                proj = dub.store.load(saved_id)
+                msg = (
+                    f"Загружен проект «{proj.title}»: готово {proj.completed_segments_count}/{len(proj.segments)} сегментов."
+                )
+                return (
+                    *_unpack_dubbing_project_ui(proj),
+                    _status_html(msg),
+                    _format_telemetry_html(svc),
+                    gr.update(),
+                )
+            except Exception as exc:
+                return _empty_dubbing_error_tuple(f"Не удалось загрузить проект: {exc}")
+
+        btn_dub_load_proj.click(
+            _on_dub_load_proj,
+            inputs=[dub_saved_projects],
+            outputs=_dub_full_outputs,
+        )
+
+        def _on_dub_refresh_projs() -> Any:
+            opts = _format_dubbing_project_options(dub)
+            return gr.update(choices=opts, value=opts[0][1] if opts else None)
+
+        btn_dub_refresh_projs.click(_on_dub_refresh_projs, outputs=[dub_saved_projects])
+
+        def _on_dub_seg_select(
+            proj_id: str,
+            seg_idx: int | None,
+        ) -> tuple[str, str, str | None, str, str | None, str | None, str | None, str | None, int]:
+            if not proj_id or seg_idx is None:
+                return "", "calm", None, "", None, None, None, None, 1
+            try:
+                proj = dub.store.load(proj_id)
+                idx = int(seg_idx)
+                if not (0 <= idx < len(proj.segments)):
+                    return "", "calm", None, "", None, None, None, None, 1
+                seg = proj.segments[idx]
+                fitted_p = seg.fitted_wav_path if (seg.fitted_wav_path and Path(seg.fitted_wav_path).exists()) else None
+                p1, p2, p3, p4, sel_num = _unpack_take_players(seg.takes)
+                return (
+                    seg.translated_text,
+                    seg.emotion,
+                    fitted_p,
+                    _format_takes_diagnostics(seg.takes),
+                    p1,
+                    p2,
+                    p3,
+                    p4,
+                    sel_num,
+                )
+            except Exception:
+                return "", "calm", None, "", None, None, None, None, 1
+
+        dub_seg_picker.change(
+            _on_dub_seg_select,
+            inputs=[dub_project_id_state, dub_seg_picker],
+            outputs=[
+                dub_seg_tr_edit,
+                dub_seg_emo_edit,
+                dub_seg_fitted_player,
+                dub_seg_takes_info,
+                dub_take_p1,
+                dub_take_p2,
+                dub_take_p3,
+                dub_take_p4,
+                dub_take_pick_radio,
+            ],
+        )
+
+        def _on_dub_regen_one(
+            proj_id: str,
+            seg_idx: int | None,
+            new_tr: str,
+            new_emo: str,
+            regen_mode: str,
+            mp3_val: bool,
+            progress: Any = gr.Progress(),
+        ) -> tuple[Any, ...]:
+            try:
+                if not proj_id or seg_idx is None:
+                    raise ValueError("Выберите сегмент дубляжа для перегенерации.")
+                proj = dub.regenerate_segment(
+                    proj_id,
+                    int(seg_idx),
+                    new_translation=new_tr,
+                    new_emotion=new_emo,
+                    quality_mode=regen_mode,
+                    export_mp3=bool(mp3_val),
+                    progress_cb=lambda frac, desc: progress(frac, desc=desc),
+                )
+                return (
+                    *_unpack_dubbing_project_ui(proj),
+                    _status_html(f"Сегмент №{int(seg_idx) + 1} переозвучен, уложен по таймкоду и вшит в MP4."),
+                    _format_telemetry_html(svc),
+                    gr.update(choices=_format_history_options(svc)),
+                )
+            except Exception as exc:
+                return _empty_dubbing_error_tuple(f"Ошибка перегенерации сегмента: {exc}")
+
+        btn_dub_regen_one.click(
+            _on_dub_regen_one,
+            inputs=[
+                dub_project_id_state,
+                dub_seg_picker,
+                dub_seg_tr_edit,
+                dub_seg_emo_edit,
+                dub_seg_regen_mode,
+                dub_export_mp3,
+            ],
+            outputs=_dub_full_outputs,
+        )
+
+        def _on_dub_apply_take(
+            proj_id: str,
+            seg_idx: int | None,
+            take_num: int,
+            mp3_val: bool,
+        ) -> tuple[Any, ...]:
+            try:
+                if not proj_id or seg_idx is None:
+                    raise ValueError("Выберите сегмент и номер дубля.")
+                proj = dub.select_segment_take(
+                    proj_id,
+                    int(seg_idx),
+                    int(take_num),
+                    export_mp3=bool(mp3_val),
+                )
+                return (
+                    *_unpack_dubbing_project_ui(proj),
+                    _status_html(f"Для сегмента №{int(seg_idx) + 1} выбран дубль №{int(take_num)} — видео MP4 обновлено."),
+                    _format_telemetry_html(svc),
+                    gr.update(),
+                )
+            except Exception as exc:
+                return _empty_dubbing_error_tuple(f"Ошибка выбора дубля: {exc}")
+
+        btn_dub_apply_take.click(
+            _on_dub_apply_take,
+            inputs=[dub_project_id_state, dub_seg_picker, dub_take_pick_radio, dub_export_mp3],
+            outputs=_dub_full_outputs,
         )
 
         # --- Обработчики ИНСТРУМЕНТОВ (Словарь, VRAM) и ИСТОРИИ ---

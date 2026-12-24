@@ -203,3 +203,207 @@ def stitch_chunks_with_crossfade(
         blended = acc[-n_ov:] * fade_out + nxt[:n_ov] * fade_in
         acc = np.concatenate([acc[:-n_ov], blended, nxt[n_ov:]]).astype(np.float32)
     return acc
+
+
+@dataclass(frozen=True)
+class MediaProbeInfo:
+    duration_sec: float
+    has_video: bool
+    has_audio: bool
+    video_codec: str = ""
+    width: int = 0
+    height: int = 0
+
+
+def probe_media_info(media_path: str | Path) -> MediaProbeInfo:
+    """Возвращает длительность и наличие видео/аудиопотоков через ffprobe (или soundfile для чистого WAV)."""
+    src = Path(media_path)
+    if not src.exists():
+        raise FileNotFoundError(f"Медиафайл не найден: {src}")
+
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin:
+        import json
+
+        cmd = [
+            ffprobe_bin,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:stream=codec_type,codec_name,width,height,duration",
+            "-of",
+            "json",
+            str(src),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if proc.returncode == 0 and proc.stdout.strip():
+            try:
+                data = json.loads(proc.stdout)
+                streams = data.get("streams", [])
+                has_v = False
+                has_a = False
+                v_codec = ""
+                w, h = 0, 0
+                max_s_dur = 0.0
+                for st in streams:
+                    ctype = str(st.get("codec_type", ""))
+                    sd = float(st.get("duration") or 0.0)
+                    max_s_dur = max(max_s_dur, sd)
+                    if ctype == "video":
+                        has_v = True
+                        v_codec = str(st.get("codec_name", ""))
+                        w = int(st.get("width") or 0)
+                        h = int(st.get("height") or 0)
+                    elif ctype == "audio":
+                        has_a = True
+                fmt_dur = float((data.get("format") or {}).get("duration") or 0.0)
+                dur = round(max(fmt_dur, max_s_dur), 3)
+                return MediaProbeInfo(
+                    duration_sec=dur,
+                    has_video=has_v,
+                    has_audio=has_a,
+                    video_codec=v_codec,
+                    width=w,
+                    height=h,
+                )
+            except Exception:
+                pass
+
+    info = sf.info(str(src))
+    return MediaProbeInfo(
+        duration_sec=round(float(info.duration), 3),
+        has_video=False,
+        has_audio=info.frames > 0,
+    )
+
+
+def mux_video_with_audio_mp4(
+    source_video_path: str | Path,
+    dubbed_audio_wav_path: str | Path,
+    output_mp4_path: str | Path,
+    *,
+    audio_bitrate: str = "192k",
+) -> Path:
+    """
+    Собирает финальное дублированное видео `.mp4` без потери качества видеопотока:
+    - если исходный кодек совместим с MP4 (`h264` / `hevc`), выполняет мгновенное `-c:v copy` с `-movflags +faststart`;
+    - иначе (VP9/WebM/AV1/AVI или если вход был чистым аудиофайлом) кодирует совместимый H.264 `yuv420p`,
+      чтобы готовый `.mp4` гарантированно открывался на телефоне (iOS Safari / Android Chrome).
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("Для сборки дублированного MP4-видео требуется системный пакет ffmpeg.")
+
+    src_v = Path(source_video_path)
+    src_a = Path(dubbed_audio_wav_path)
+    dst = Path(output_mp4_path).with_suffix(".mp4")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    probe = probe_media_info(src_v)
+    if not probe.has_video:
+        # Если на вход дубляжа подали чистый аудиофайл (подкаст/лекцию), создаём компактный MP4 с тёмным студийным фоном
+        audio_info = sf.info(str(src_a))
+        dur = max(0.5, float(audio_info.duration))
+        cmd_black = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=0x121417:s=1280x720:r=24:d={dur:.3f}",
+            "-i",
+            str(src_a),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-tune",
+            "stillimage",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            audio_bitrate,
+            "-movflags",
+            "+faststart",
+            "-shortest",
+            str(dst),
+        ]
+        proc = subprocess.run(cmd_black, capture_output=True, text=True, timeout=300)
+        if proc.returncode != 0 or not dst.exists():
+            raise RuntimeError(f"Ошибка сборки MP4 из аудиодорожки: {(proc.stderr or '').strip()}")
+        return dst
+
+    can_copy = probe.video_codec.lower() in {"h264", "avc1", "hevc", "h265", "mpeg4"}
+    if can_copy:
+        cmd_copy = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src_v),
+            "-i",
+            str(src_a),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            audio_bitrate,
+            "-movflags",
+            "+faststart",
+            str(dst),
+        ]
+        proc = subprocess.run(cmd_copy, capture_output=True, text=True, timeout=300)
+        if proc.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+            return dst
+
+    # Резервное перекодирование в мобильно-совместимый H.264 MP4
+    cmd_reencode = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src_v),
+        "-i",
+        str(src_a),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        audio_bitrate,
+        "-movflags",
+        "+faststart",
+        str(dst),
+    ]
+    proc2 = subprocess.run(cmd_reencode, capture_output=True, text=True, timeout=600)
+    if proc2.returncode != 0 or not dst.exists():
+        raise RuntimeError(f"Не удалось собрать дублированный MP4: {(proc2.stderr or '').strip()}")
+    return dst
