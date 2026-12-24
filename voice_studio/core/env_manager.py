@@ -215,7 +215,7 @@ ENV_SPECS: dict[str, IsolatedEnvSpec] = {
         title="MOSS-SoundEffect v2.0 (звуковые эффекты, Apache-2.0)",
         probe_module="moss_soundeffect_v2",
         deps_packages=(
-            "numpy==1.26.4",
+            "numpy>=2.1.0,<3",  # numpy 1.x несовместим с Python 3.13 и системными пакетами Colab
             "transformers==4.57.1",
             "diffusers==0.37.1",
             "huggingface_hub>=0.34.0,<1.0.0",
@@ -327,7 +327,10 @@ class IsolatedEnvManager:
 
     def _probe_error(self, env_name: str) -> str | None:
         """Импортирует пакет в отдельном процессе; возвращает конец текста ошибки или None."""
-        cmd = [sys.executable, "-c", f"import {ENV_SPECS[env_name].probe_module}"]
+        cmd = [sys.executable, "-c", (
+            "from voice_studio.core.torch_compat import restore_removed_torch_api; "
+            f"restore_removed_torch_api(); import {ENV_SPECS[env_name].probe_module}"
+        )]
         try:
             # Первый импорт torch на холодном диске Colab занимает десятки секунд
             res = subprocess.run(
@@ -438,7 +441,9 @@ class IsolatedEnvManager:
             str(target_dir),
         ]
         if no_deps:
-            cmd.append("--no-deps")
+            # Зависимости подобраны вручную и проверяются импортом, поэтому заявленный пакетом
+            # предел версии Python не мешает (ACE-Step запрещает 3.13, хотя работает на нём)
+            cmd += ["--no-deps", "--ignore-requires-python"]
         cmd.extend(packages)
         proc = subprocess.run(
             cmd,

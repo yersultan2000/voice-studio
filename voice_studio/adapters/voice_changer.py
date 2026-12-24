@@ -20,6 +20,7 @@ import soundfile as sf
 from voice_studio.audio.media import split_audio_at_silences, stitch_chunks_with_crossfade
 from voice_studio.core.env_manager import IsolatedEnvManager
 from voice_studio.core.model_manager import SubprocessWorkerClient
+from voice_studio.core.torch_compat import restore_removed_torch_api
 
 
 @dataclass
@@ -257,6 +258,7 @@ class OpenVoiceV2WorkerBackend:
         import torch
         from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
 
+        restore_removed_torch_api()
         _patch_openvoice_compat()
         from openvoice.api import ToneColorConverter  # type: ignore[import-not-found]
 

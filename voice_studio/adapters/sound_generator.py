@@ -17,6 +17,7 @@ import soundfile as sf
 
 from voice_studio.core.env_manager import IsolatedEnvManager
 from voice_studio.core.model_manager import SubprocessWorkerClient
+from voice_studio.core.torch_compat import restore_removed_torch_api
 
 SFX_MAX_SECONDS = 30.0
 MUSIC_MIN_SECONDS = 10.0
@@ -119,6 +120,7 @@ class MossSoundEffectWorkerBackend:
         os.environ["TORCHDYNAMO_DISABLE"] = "1"
 
         import torch
+        restore_removed_torch_api()
         from moss_soundeffect_v2 import MossSoundEffectPipeline  # type: ignore[import-not-found]
 
         self._pipe = MossSoundEffectPipeline.from_pretrained(

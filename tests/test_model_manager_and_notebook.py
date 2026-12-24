@@ -6,8 +6,11 @@ import base64
 import io
 import json
 import re
+import sys
 import tarfile
 from pathlib import Path
+
+import pytest
 
 from voice_studio.adapters.chatterbox_tts import compute_chatterbox_params
 from voice_studio.adapters.qwen_tts import build_qwen_style_instruction, map_qwen_language
@@ -200,3 +203,26 @@ def test_whisper_brings_its_own_cublas_and_changed_env_is_reinstalled(tmp_path, 
     assert not manager.is_installed("whisper")
     manager.marker_path("whisper").write_text(spec.fingerprint + "\n", encoding="utf-8")
     assert manager.is_installed("whisper")
+
+
+def test_environments_fit_colab_python_313_and_new_torch() -> None:
+    """Colab перешёл на Python 3.13: numpy 1.x ломал эффекты, ограничение пакета — музыку."""
+    import inspect
+    import types
+
+    from voice_studio.core import torch_compat
+    from voice_studio.core.env_manager import ENV_SPECS, IsolatedEnvManager
+
+    assert not any(p.startswith("numpy==1") for spec in ENV_SPECS.values() for p in spec.deps_packages)
+    assert "--ignore-requires-python" in inspect.getsource(IsolatedEnvManager._pip_install_target)
+
+    fake_torch = types.SimpleNamespace(jit=types.SimpleNamespace())
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, "torch", fake_torch)
+        torch_compat.restore_removed_torch_api()
+
+    @fake_torch.jit.script
+    def double(x: int) -> int:
+        return 2 * x
+
+    assert double(4) == 8
