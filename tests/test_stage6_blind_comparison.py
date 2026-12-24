@@ -112,3 +112,45 @@ def test_full_ui_has_all_sections_and_uses_saved_engine(svc) -> None:
         assert values[label] == "chatterbox_v3"
     source = inspect.getsource(build_gradio_app)
     assert "подключается на этапе" not in source
+
+
+def test_gpu_acceptance_runs_every_section_and_isolates_failures(svc, monkeypatch) -> None:
+    """Сама приёмка исполняется только на T4, поэтому её сценарий проверяем на тестовых моделях."""
+    import numpy as np
+
+    from voice_studio import verification as v
+    from voice_studio.adapters.base import SynthesisResult
+
+    class LongSpeech(v._SyntheticTestAdapter):
+        def synthesize(self, request):
+            short = super().synthesize(request)
+            return SynthesisResult(audio=np.tile(short.audio, 4), sample_rate=short.sample_rate, engine_id=self.adapter_id)
+
+    class Similarity(v._ControlledSimilarityAdapter):
+        def embed_segments(self, wav_paths):
+            return np.ones((len(wav_paths), 8), dtype=np.float32)
+
+    class BrokenMusic(v._ControlledSoundVerifyAdapter):
+        def generate(self, request):
+            raise RuntimeError("CUDA out of memory")
+
+    for adapter in (
+        LongSpeech("qwen_custom", "Qwen"),
+        LongSpeech("chatterbox_v3", "Chatterbox"),
+        LongSpeech("qwen_design", "Design"),
+        v._DialogWhisperVerifyAdapter(),
+        Similarity([0.9, 0.8, 0.7, 0.6]),
+        v._ControlledVCVerifyAdapter("chatterbox_vc"),
+        v._ControlledVCVerifyAdapter("openvoice_v2"),
+        v._ControlledIsolatorVerifyAdapter("mel_band_roformer"),
+        v._ControlledIsolatorVerifyAdapter("demucs_v4"),
+        v._ControlledTranslatorVerifyAdapter(),
+        v._ControlledSoundVerifyAdapter("moss_sfx"),
+        BrokenMusic("ace_step"),
+    ):
+        svc.model_manager.register(adapter)
+    monkeypatch.setattr(v, "StudioTTSService", lambda config: svc)
+    items = v._run_gpu_acceptance(svc.config)
+    assert len(items) == 11
+    failed = {i.feature: i.reason for i in items if i.status != "работает"}
+    assert failed == {"GPU: ACE-Step 1.5 turbo": "CUDA out of memory"}

@@ -206,6 +206,7 @@ class SoundService:
                     target_lufs=target_lufs,
                     true_peak_dbtp=self.config.true_peak_dbtp,
                     fade_out_sec=fade_out_sec,
+                    max_limiting_db=6.0 if kind == "music" else 0.0,
                 )
                 out_dir.mkdir(parents=True, exist_ok=True)
                 wav_path = out_dir / f"{kind}_{number}.wav"

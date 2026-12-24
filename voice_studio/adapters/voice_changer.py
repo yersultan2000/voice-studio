@@ -218,6 +218,18 @@ def _patch_openvoice_compat() -> None:
     ov_api.spectrogram_torch = _compat_spectrogram_torch
 
 
+def _build_converter_without_watermark(converter_cls: Any, cfg_path: str, device: str) -> Any:
+    """
+    Официальный `ToneColorConverter(enable_watermark=False)` падает: он передаёт этот аргумент
+    базовому классу, который его не принимает. Инициализируем базовый класс напрямую.
+    """
+    converter = converter_cls.__new__(converter_cls)
+    converter_cls.__mro__[1].__init__(converter, cfg_path, device=device)
+    converter.watermark_model = None
+    converter.version = getattr(converter.hps, "_version_", "v1")
+    return converter
+
+
 class OpenVoiceV2WorkerBackend:
     """Бэкенд OpenVoice V2 (`myshell-ai/OpenVoiceV2`, ToneColorConverter, MIT)."""
 
@@ -259,7 +271,7 @@ class OpenVoiceV2WorkerBackend:
             filename="converter/checkpoint.pth",
             cache_dir=str(hf_dir) if hf_dir else None,
         )
-        self._converter = ToneColorConverter(cfg_path, device=self._device, enable_watermark=False)
+        self._converter = _build_converter_without_watermark(ToneColorConverter, cfg_path, self._device)
         self._converter.load_ckpt(ckpt_path)
         self._sample_rate = int(self._converter.hps.data.sampling_rate)
 

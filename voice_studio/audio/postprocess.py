@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-from scipy import signal
+from scipy import ndimage, signal
 
 
 @dataclass
@@ -506,6 +506,19 @@ def measure_multichannel_lufs(audio: np.ndarray, sr: int) -> float:
     return -0.691 + 10.0 * math.log10(float(np.mean(final)))
 
 
+def _limit_linked(arr: np.ndarray, sr: int, ceiling: float) -> np.ndarray:
+    """Лимитер с опережением 5 мс и общей для каналов огибающей; потолок держится по истинному пику."""
+    oversampled = np.abs(signal.resample_poly(arr, 4, 1, axis=0)).max(axis=1)
+    peaks = oversampled[: arr.shape[0] * 4].reshape(arr.shape[0], 4).max(axis=1)
+    wanted = np.minimum(1.0, ceiling / np.maximum(peaks, 1e-9))
+    half = max(1, int(0.005 * sr))
+    held = ndimage.minimum_filter1d(wanted, size=4 * half + 1, mode="nearest")
+    smooth = ndimage.uniform_filter1d(held, size=2 * half + 1, mode="nearest")
+    limited = arr * smooth.astype(np.float32)[:, None]
+    true_peak = float(np.max(np.abs(signal.resample_poly(limited, 4, 1, axis=0))))
+    return limited * min(1.0, ceiling / max(true_peak, 1e-9))
+
+
 def master_sound(
     audio: np.ndarray,
     sr: int,
@@ -514,10 +527,12 @@ def master_sound(
     true_peak_dbtp: float = -1.0,
     fade_in_sec: float = 0.004,
     fade_out_sec: float = 0.03,
+    max_limiting_db: float = 0.0,
 ) -> tuple[np.ndarray, AudioStats]:
     """
-    Мастеринг эффектов и музыки с сохранением стерео и динамики: только фейды по краям и единое
-    усиление, ограниченное истинным пиком (без лимитера, чтобы не раздавить удары и атаки).
+    Мастеринг эффектов и музыки с сохранением стерео и динамики: фейды по краям и единое усиление,
+    ограниченное истинным пиком. `max_limiting_db` разрешает прижать редкие пики не более чем
+    на указанную величину (для музыки), с одинаковым усилением каналов, чтобы не сдвигать стерео.
     """
     arr = np.nan_to_num(np.asarray(audio, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0).copy()
     if arr.ndim == 1:
@@ -536,9 +551,12 @@ def master_sound(
     true_peak = float(np.max(np.abs(signal.resample_poly(arr, 4, 1, axis=0))))
     true_peak = max(true_peak, float(np.max(np.abs(arr))), 1e-9)
     loudness_gain = 10.0 ** ((target_lufs - measure_multichannel_lufs(arr, sr)) / 20.0)
-    peak_gain = 10.0 ** (true_peak_dbtp / 20.0) / true_peak
-    gain = min(loudness_gain, peak_gain)
+    ceiling = 10.0 ** (true_peak_dbtp / 20.0)
+    peak_gain = ceiling / true_peak
+    gain = min(loudness_gain, peak_gain * 10.0 ** (max_limiting_db / 20.0))
     arr *= gain
+    if gain > peak_gain:
+        arr = _limit_linked(arr, sr, ceiling)
     stats = AudioStats(
         round(n / float(sr), 3),
         sr,

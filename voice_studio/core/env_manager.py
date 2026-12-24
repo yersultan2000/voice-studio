@@ -88,6 +88,7 @@ ENV_SPECS: dict[str, IsolatedEnvSpec] = {
             "diffusers==0.29.0",
             "huggingface_hub>=0.28.0",
             "librosa==0.11.0",
+            "setuptools<81",  # resemble-perth импортирует pkg_resources, удалённый в новых версиях
             "s3tokenizer>=0.1.7",
             "resemble-perth>=1.0.0",
             "conformer==0.3.2",
@@ -111,7 +112,7 @@ ENV_SPECS: dict[str, IsolatedEnvSpec] = {
             "huggingface_hub>=0.26.0",
             "tokenizers>=0.20.0,<1.0.0",
             "onnxruntime>=1.18.0,<2.0.0",
-            "av>=12.0.0",
+            "av>=12.0.0,<19",
             "tqdm>=4.65.0",
         ),
         no_deps_packages=("faster-whisper==1.2.1",),
@@ -146,6 +147,7 @@ ENV_SPECS: dict[str, IsolatedEnvSpec] = {
             "eng_to_ipa>=0.0.2",
             "pypinyin>=0.50.0",
             "cn2an>=0.5.22",
+            "setuptools<81",  # cn2an импортирует pkg_resources
             "jieba>=0.42.1",
         ),
         no_deps_packages=("git+https://github.com/myshell-ai/OpenVoice.git",),
@@ -230,6 +232,7 @@ ENV_SPECS: dict[str, IsolatedEnvSpec] = {
             "accelerate>=1.12.0",
             "vector-quantize-pytorch>=1.27.15",
             "pytorch-wavelets>=1.3.0",
+            "setuptools<81",  # pytorch-wavelets импортирует pkg_resources; без него качество молча падает
             "pywavelets>=1.9.0",
             "einops>=0.8.1",
             "loguru>=0.7.3",

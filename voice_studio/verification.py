@@ -385,7 +385,9 @@ def _run_gpu_acceptance(cfg: StudioConfig) -> list[CheckItem]:
 
     def tts_qwen() -> str:
         out = svc.synthesize_text(
-            "Проверка режима Максимум и распознавания с таймкодами.",
+            # Не короче 5 секунд: эта же запись служит образцом для замены голоса
+            "Проверка режима Максимум и распознавания с таймкодами. Утром мы выезжаем на съёмку, "
+            "поэтому заранее проверьте камеру, микрофон и запасные батареи.",
             voice_id="builtin_ryan",
             engine="qwen_custom",
             language="ru",
@@ -409,7 +411,7 @@ def _run_gpu_acceptance(cfg: StudioConfig) -> list[CheckItem]:
         out = tools.transcribe_and_diarize(source(), language="ru")
         if not out.transcript.words:
             raise RuntimeError("Whisper не вернул ни одного слова")
-        return f"слов: {len(out.transcript.words)}, текст: {out.transcript.text[:60]}"
+        return f"слов: {len(out.transcript.words)}, текст: {out.transcript.full_text[:60]}"
 
     def voice_change(engine: str) -> Callable[[], str]:
         def run() -> str:

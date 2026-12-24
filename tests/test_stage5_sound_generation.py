@@ -243,3 +243,34 @@ def test_worker_survives_a_flood_of_stderr(svc, tmp_path, monkeypatch) -> None:
             client.call("die")
     finally:
         client.stop()
+
+
+def test_music_limiter_raises_loudness_and_keeps_stereo_and_peak() -> None:
+    from scipy import signal
+
+    sr = 48000
+    t = np.arange(4 * sr) / sr
+    tone = 0.05 * np.sin(2 * np.pi * 220 * t)
+    audio = np.stack([tone, 0.5 * tone], axis=1).astype(np.float32)
+    for sec in (1, 2, 3):
+        audio[sec * sr : sec * sr + 200] *= 16
+    plain, before = master_sound(audio, sr, target_lufs=-14.0)
+    limited, after = master_sound(audio, sr, target_lufs=-14.0, max_limiting_db=6.0)
+    assert before.lufs + 4.0 < after.lufs <= -13.9
+    assert np.max(np.abs(signal.resample_poly(limited, 4, 1, axis=0))) <= 10 ** (-1 / 20) + 1e-4
+    middle = slice(sr // 2, 3 * sr)
+    np.testing.assert_allclose(limited[middle, 1], 0.5 * limited[middle, 0], atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("env_name", "requirement"),
+    [
+        ("chatterbox", "setuptools<81"),
+        ("ace_step", "setuptools<81"),
+        ("openvoice", "setuptools<81"),
+        ("whisper", "av>=12.0.0,<19"),
+    ],
+)
+def test_versions_that_broke_real_models_stay_pinned(env_name: str, requirement: str) -> None:
+    """Найдено прогоном с настоящими весами: пакеты импортировались, но модель падала при работе."""
+    assert requirement in ENV_SPECS[env_name].deps_packages
