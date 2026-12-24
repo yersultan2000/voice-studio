@@ -13,10 +13,11 @@ from voice_studio.text.pronunciation import ACUTE, RU_VOWELS
 class ParsedDialogueLine:
     line_index: int
     speaker: str
-    emotion: str  # "calm" | "angry" | "sad" | "happy" | "whisper"
+    emotion: str  # один из SUPPORTED_EMOTION_SLOTS
     raw_replica: str
     subtitle_text: str  # Чистый текст реплики без [эмоций], [пауз] и служебных знаков ударений '+'
     pause_after_ms: int | None = None
+    emotion_is_tagged: bool = False  # без тега эмоцию подбирает студия по смыслу реплики
 
 
 # Пример строки: "Анна: [радостный] Привет! Как дела?" или "[шёпот] Виктор: Тише..."
@@ -107,22 +108,23 @@ def parse_dialogue_script(script_text: str) -> list[ParsedDialogueLine]:
 
     parsed: list[ParsedDialogueLine] = []
     for speaker, pre_tag, body in raw_records:
-        emotion = "calm"
+        tag: str | None = None
         if pre_tag and pre_tag.strip().lower() in EMOTION_ALIASES:
-            emotion = EMOTION_ALIASES[pre_tag.strip().lower()]
+            tag = EMOTION_ALIASES[pre_tag.strip().lower()]
 
         lead_m = _LEADING_EMOTION_RE.match(body)
         if lead_m and lead_m.group(1).strip().lower() in EMOTION_ALIASES:
-            emotion = EMOTION_ALIASES[lead_m.group(1).strip().lower()]
+            tag = EMOTION_ALIASES[lead_m.group(1).strip().lower()]
             body = lead_m.group(2).strip()
         else:
             # Проверяем первый внутренний тег эмоции в реплике (например "Привет! [радостный] Как ты?")
             for tag_m in _INLINE_TAG_RE.finditer(body):
                 t_key = tag_m.group(1).strip().lower()
                 if t_key in EMOTION_ALIASES:
-                    emotion = EMOTION_ALIASES[t_key]
+                    tag = EMOTION_ALIASES[t_key]
                     break
 
+        is_tagged = tag is not None and tag != "auto"
         body_wo_trail, trail_pause = _extract_trailing_pause(body)
         sub_txt = _clean_subtitle_text(body_wo_trail)
         if not sub_txt:
@@ -132,10 +134,11 @@ def parse_dialogue_script(script_text: str) -> list[ParsedDialogueLine]:
             ParsedDialogueLine(
                 line_index=len(parsed),
                 speaker=speaker,
-                emotion=emotion,
+                emotion=tag if is_tagged and tag else "calm",
                 raw_replica=body_wo_trail,
                 subtitle_text=sub_txt,
                 pause_after_ms=trail_pause,
+                emotion_is_tagged=is_tagged,
             )
         )
 

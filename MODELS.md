@@ -17,6 +17,7 @@
 | Voice Design (голос по текстовому описанию) | 1 | `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` | [HF Card](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign) | `Apache-2.0` | **Да** (без ограничений) | ~4.6 ГБ | `qwen_tts` (`transformers==4.57.3`) |
 | Voice Cloning (клонирование по образцу 5–30 сек) | 1 | `Qwen/Qwen3-TTS-12Hz-1.7B-Base` (и `0.6B-Base`) + `Qwen3-TTS-Tokenizer-12Hz` | [HF Card](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | `Apache-2.0` | **Да** (при наличии прав на исходный голос) | ~4.6 ГБ | `qwen_tts` (`transformers==4.57.3`) |
 | TTS + Voice Cloning + контроль экспрессии | 1 | **Chatterbox Multilingual V3** (`ResembleAI/chatterbox`, `t3_model="v3"`, 23 языка вкл. `ru`/`en`) | [resemble-ai/chatterbox](https://github.com/resemble-ai/chatterbox), [HF Card](https://huggingface.co/ResembleAI/chatterbox) | `MIT` | **Да** (встроен неслышимый водяной знак PerTh) | ~3.2 ГБ | `chatterbox` (`transformers==5.2.0`, `diffusers==0.29.0`) |
+| Эмоция фразы по смыслу текста | 1, 2, 4 | `MaxKazak/ruBert-base-russian-emotion-detection` | [HF Card](https://huggingface.co/MaxKazak/ruBert-base-russian-emotion-detection) | `Apache-2.0` | **Да** | 0 (CPU) | системный `transformers` |
 | Оценка сходства голоса (режим «Максимум») и эмбеддинги дикторов | 2, 3 | `speechbrain/spkrec-ecapa-voxceleb` (ECAPA-TDNN) | [HF Card](https://huggingface.co/speechbrain/spkrec-ecapa-voxceleb) | `Apache-2.0` | **Да** | ~0.5 ГБ (или CPU) | `core_audio` |
 | Speech-to-Text (таймкоды слов, проверка дублей в «Максимум», SRT) | 2, 3, 4 | `Systran/faster-whisper-large-v3-turbo` (опц. `large-v3`) | [SYSTRAN/faster-whisper](https://github.com/SYSTRAN/faster-whisper), [openai/whisper-large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) | `MIT` | **Да** | ~2.2 ГБ (`float16`) | `whisper` (`ctranslate2`) |
 | Voice Changer (замена тембра с сохранением интонации) | 3 | **Chatterbox VC** (`chatterbox.vc.ChatterboxVC`, S3Gen zero-shot) + альтернатива **OpenVoice V2** (`myshell-ai/OpenVoice_v2`) | [resemble-ai/chatterbox](https://github.com/resemble-ai/chatterbox), [myshell-ai/OpenVoice](https://github.com/myshell-ai/OpenVoice) | `MIT` (обе модели) | **Да** (при наличии прав на целевой голос) | ~2.8 ГБ (`ChatterboxVC`) / ~1.6 ГБ (`OpenVoice V2`) | `chatterbox` / `openvoice` |
@@ -96,3 +97,9 @@
 | `FunAudioLLM/ThinkSound` | Foley / SFX | Non-Commercial | В README явно запрещено коммерческое использование. |
 | `stabilityai/stable-audio-open-1.0` / `small` | SFX | Stability AI Community License | Требует регистрации, gated-доступа и ограничивает выручку порогом \$1M/год. Заменён на `MOSS-SoundEffect-v2.0` (`Apache-2.0`). |
 | `facebook/musicgen-*` | Музыка | `CC-BY-NC-4.0` | Веса Meta AudioCraft закрыты для коммерческого использования; заменён на `ACE-Step 1.5` (`MIT`). |
+
+---
+
+## Встроенные русские голоса
+
+Файлы в `voice_studio/assets/voices` полностью синтетические, голосов реальных людей в них нет. Каждая эмоция разыграна моделью `Qwen3-TTS-12Hz-1.7B-VoiceDesign` (`Apache-2.0`) по текстовому описанию, затем почти все записи `Chatterbox VC` (`MIT`) перенёс на один тембр персонажа, чтобы голос не менялся от фразы к фразе. Шёпот получен из тихой речи заменой тона голосовых связок на шум. Записи после Chatterbox содержат неслышимый водяной знак Perth.

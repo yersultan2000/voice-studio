@@ -266,6 +266,10 @@ class ModelManager:
         progress_cb: Callable[[str], None] | None = None,
     ) -> ModelAdapterProtocol:
         """Выгружает текущую модель (если она другая) и загружает запрошенный адаптер."""
+        if self._lock.acquire(blocking=False):
+            self._lock.release()
+        elif progress_cb:
+            progress_cb("Модель ещё загружается, озвучка начнётся сразу после этого...")
         with self._lock:
             if adapter_id not in self._adapters:
                 raise KeyError(

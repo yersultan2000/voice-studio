@@ -41,7 +41,8 @@ class DummyTTSAdapter(BaseTTSAdapter):
         self.requests.append(request)
         sr = 24000
         hz = self.base_hz + ((request.seed or 0) % 40)
-        t = np.linspace(0.0, 0.9, int(sr * 0.9), endpoint=False, dtype=np.float32)
+        dur = max(0.9, len(request.text) / 14.0)  # правдоподобный темп речи
+        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
         audio = (0.2 * np.sin(2.0 * math.pi * hz * t) + 0.1 * np.sin(4.0 * math.pi * hz * t)).astype(np.float32)
         return SynthesisResult(audio=audio, sample_rate=sr, engine_id=self.adapter_id)
 

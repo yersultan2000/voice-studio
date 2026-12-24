@@ -112,6 +112,7 @@ for loaded_module in [m for m in sys.modules if m.split(".")[0] == "voice_studio
 subprocess.check_call([
     sys.executable, "-m", "pip", "install", "-q",
     "gradio>=5.0.0", "numpy>=1.24.0", "scipy>=1.11.0", "soundfile>=0.12.1", "noisereduce>=3.0.0",
+    "transformers>=4.51.0", "uv",
 ])
 
 from voice_studio.config import resolve_studio_config
@@ -123,17 +124,24 @@ print(f"Студия готова. Хранилище: {{cfg.root_dir}} (Google 
 print(f"Устройство: {{gpu.device_name}} | Свободно VRAM: {{gpu.free_vram_gb:.1f}} / {{gpu.total_vram_gb:.1f}} ГБ")
 '''
 
-    cell2_verify = '''# @title 2. Проверка (Этапы 1–6: реальный запуск функций -> работает / ошибка / причина)
-# Поставьте True, если хотите прямо в этой ячейке скачать веса (больше 30 ГБ) и проверить каждую модель на T4:
+    cell3_verify = '''# @title 3. Проверка студии (по желанию, для работы не нужна)
+# Поставьте True, чтобы проверить все функции без моделей (около минуты):
+RUN_LOGIC_CHECK = False
+# Поставьте True, чтобы скачать веса (больше 30 ГБ) и проверить каждую модель на T4:
 RUN_GPU_SYNTHESIS_CHECK = False
 
-from voice_studio.verification import format_verification_report, run_studio_verification
+if RUN_LOGIC_CHECK or RUN_GPU_SYNTHESIS_CHECK:
+    from voice_studio.verification import format_verification_report, run_studio_verification
 
-items = run_studio_verification(run_gpu_models=RUN_GPU_SYNTHESIS_CHECK)
-print(format_verification_report(items))
+    # В видеопамяти помещается одна модель, поэтому студия на время проверки свою выгружает
+    studio_service.model_manager.unload_active()
+    items = run_studio_verification(run_gpu_models=RUN_GPU_SYNTHESIS_CHECK)
+    print(format_verification_report(items))
+else:
+    print("Проверка пропущена. Студия открыта в ячейке выше.")
 '''
 
-    cell3_launch = '''# @title 3. Запуск мобильного интерфейса «ДУБЛЬ» (экран 360–430 px)
+    cell2_launch = '''# @title 2. Запуск мобильного интерфейса «ДУБЛЬ» (экран 360–430 px)
 from voice_studio.config import resolve_studio_config
 from voice_studio.services.tts_service import StudioTTSService
 from voice_studio.ui.app import launch_studio
@@ -143,6 +151,7 @@ studio_service = StudioTTSService(config=studio_cfg)
 
 # Открывается прямо внутри ноутбука + создаёт ссылку *.gradio.live,
 # которую удобно открыть на телефоне во весь экран браузера.
+# Модель озвучки в это время загружается в фоне, чтобы первая озвучка началась быстрее.
 launch_studio(studio_service, share=True, inline=True)
 '''
 
@@ -183,16 +192,16 @@ launch_studio(studio_service, share=True, inline=True)
             {
                 "cell_type": "code",
                 "execution_count": None,
-                "metadata": {"id": "dubl_verify_cell", "cellView": "form"},
+                "metadata": {"id": "dubl_launch_cell", "cellView": "form"},
                 "outputs": [],
-                "source": _to_source_lines(cell2_verify),
+                "source": _to_source_lines(cell2_launch),
             },
             {
                 "cell_type": "code",
                 "execution_count": None,
-                "metadata": {"id": "dubl_launch_cell", "cellView": "form"},
+                "metadata": {"id": "dubl_verify_cell", "cellView": "form"},
                 "outputs": [],
-                "source": _to_source_lines(cell3_launch),
+                "source": _to_source_lines(cell3_verify),
             },
         ],
     }

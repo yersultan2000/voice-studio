@@ -280,7 +280,7 @@ class PreferencesStore:
     """Хранение пользовательских настроек по умолчанию на Google Drive."""
 
     DEFAULT_PREFERENCES: dict[str, Any] = {
-        "default_engine": "qwen_custom",
+        "default_engine": "chatterbox_v3",
         "default_language": "ru",
         "default_speed": 1.0,
         "default_pause_ms": 280,

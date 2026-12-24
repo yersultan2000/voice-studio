@@ -11,19 +11,27 @@ from pathlib import Path
 
 from voice_studio.audio.denoise import CloneSampleReport, prepare_clone_reference
 from voice_studio.config import StudioConfig
+from voice_studio.voices.casting import character_gender, speaker_gender, text_style
 
 
 class ConsentRequiredError(PermissionError):
     """Выбрасывается при попытке клонировать голос без подтверждения прав."""
 
 
-SUPPORTED_EMOTION_SLOTS = ("calm", "angry", "sad", "happy", "whisper")
+SUPPORTED_EMOTION_SLOTS = ("calm", "happy", "sad", "angry", "fear", "surprise", "tender", "whisper")
+
+# Значение списка голосов «подобрать под текст»
+AUTO_VOICE_ID = "auto"
+STUDIO_VOICES_DIR = Path(__file__).resolve().parents[1] / "assets" / "voices"
 
 EMOTION_LABELS_RU: dict[str, str] = {
     "calm": "Спокойный",
     "angry": "Злой",
     "sad": "Грустный",
     "happy": "Радостный",
+    "fear": "Испуганный",
+    "surprise": "Удивлённый",
+    "tender": "Нежный",
     "whisper": "Шёпот",
 }
 
@@ -32,6 +40,9 @@ EMOTION_PROSODY_RU: dict[str, tuple[str, float]] = {
     "angry": ("Говори резко, жёстко и сердито, с напряжённой злой интонацией.", 0.78),
     "sad": ("Говори негромко, печально и задумчиво, с грустью в голосе.", 0.45),
     "happy": ("Говори радостно, тепло и энергично, с улыбкой в голосе.", 0.75),
+    "fear": ("Говори испуганно, сбивчиво и тревожно, с дрожью в голосе.", 0.70),
+    "surprise": ("Говори изумлённо, с резким подъёмом тона, не веря услышанному.", 0.75),
+    "tender": ("Говори нежно, ласково и негромко, с теплом в голосе.", 0.45),
     "whisper": ("Говори тихим отчётливым шёпотом близко к микрофону.", 0.25),
 }
 
@@ -40,6 +51,9 @@ EMOTION_PROSODY_EN: dict[str, tuple[str, float]] = {
     "angry": ("Speak sharply, sternly, and angrily with tense intensity.", 0.78),
     "sad": ("Speak softly, sadly, and reflectively with a melancholic tone.", 0.45),
     "happy": ("Speak joyfully, warmly, and enthusiastically with a smile.", 0.75),
+    "fear": ("Speak fearfully and anxiously, with a trembling voice.", 0.70),
+    "surprise": ("Speak in amazement, with a sharply rising tone of disbelief.", 0.75),
+    "tender": ("Speak tenderly, softly, and affectionately.", 0.45),
     "whisper": ("Speak in a quiet, clear, intimate close-mic whisper.", 0.25),
 }
 
@@ -55,6 +69,8 @@ def resolve_emotion_prosody(
         return base_style_instruct, base_expressiveness
     table = EMOTION_PROSODY_RU if language.lower().startswith("ru") else EMOTION_PROSODY_EN
     emo_inst, emo_expr = table[emotion]
+    # Регулятор «Выразительность» усиливает или смягчает любую эмоцию, 0.5 оставляет её как есть
+    emo_expr = round(max(0.05, min(1.0, emo_expr + 0.5 * (float(base_expressiveness) - 0.5))), 3)
     combined_inst = f"{emo_inst} {base_style_instruct}".strip() if base_style_instruct.strip() else emo_inst
     return combined_inst, emo_expr
 
@@ -63,7 +79,7 @@ def resolve_emotion_prosody(
 class VoiceProfile:
     voice_id: str
     name: str
-    source: str  # "builtin_qwen" | "builtin_chatterbox" | "designed" | "cloned"
+    source: str  # "builtin_studio" | "builtin_qwen" | "builtin_chatterbox" | "designed" | "cloned"
     description: str
     language_hint: str = "ru"
     qwen_speaker_id: str | None = None
@@ -74,6 +90,8 @@ class VoiceProfile:
     created_at: str = ""
     emotion_samples: dict[str, str] = field(default_factory=dict)
     emotion_texts: dict[str, str] = field(default_factory=dict)
+    gender: str = ""  # "m" | "f"
+    style: str = ""  # для чего голос подходит лучше всего, см. voices/casting.py
 
     @property
     def supports_qwen_custom(self) -> bool:
@@ -114,6 +132,7 @@ BUILTIN_VOICES: tuple[VoiceProfile, ...] = (
         description="Плотный ритмичный мужской голос для закадровой озвучки и обзоров.",
         language_hint="ru",
         qwen_speaker_id="Ryan",
+        gender="m",
     ),
     VoiceProfile(
         voice_id="builtin_aiden",
@@ -122,6 +141,7 @@ BUILTIN_VOICES: tuple[VoiceProfile, ...] = (
         description="Ясный открытый мужской тембр среднего регистра для подкастов и уроков.",
         language_hint="ru",
         qwen_speaker_id="Aiden",
+        gender="m",
     ),
     VoiceProfile(
         voice_id="builtin_serena",
@@ -130,6 +150,7 @@ BUILTIN_VOICES: tuple[VoiceProfile, ...] = (
         description="Тёплый спокойный женский голос для аудиокниг, документалистики и эссе.",
         language_hint="ru",
         qwen_speaker_id="Serena",
+        gender="f",
     ),
     VoiceProfile(
         voice_id="builtin_vivian",
@@ -138,6 +159,7 @@ BUILTIN_VOICES: tuple[VoiceProfile, ...] = (
         description="Яркий выразительный молодой женский тембр для роликов и диалогов.",
         language_hint="ru",
         qwen_speaker_id="Vivian",
+        gender="f",
     ),
     VoiceProfile(
         voice_id="builtin_uncle_fu",
@@ -146,6 +168,7 @@ BUILTIN_VOICES: tuple[VoiceProfile, ...] = (
         description="Низкий выдержанный мужской тембр для трейлеров и характерных ролей.",
         language_hint="ru",
         qwen_speaker_id="Uncle_Fu",
+        gender="m",
     ),
     VoiceProfile(
         voice_id="builtin_sohee",
@@ -154,6 +177,7 @@ BUILTIN_VOICES: tuple[VoiceProfile, ...] = (
         description="Эмоционально пластичный женский голос для художественных сцен.",
         language_hint="ru",
         qwen_speaker_id="Sohee",
+        gender="f",
     ),
     VoiceProfile(
         voice_id="builtin_chatterbox_default",
@@ -163,6 +187,42 @@ BUILTIN_VOICES: tuple[VoiceProfile, ...] = (
         language_hint="ru",
     ),
 )
+
+
+def _load_studio_voices() -> tuple[VoiceProfile, ...]:
+    """
+    Русские голоса студии: у каждого персонажа записан образец на каждую эмоцию.
+    Образцы лежат рядом с кодом; во встроенном в ноутбук резервном пакете их нет, тогда список пуст.
+    """
+    try:
+        catalog = json.loads((STUDIO_VOICES_DIR / "voices.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    voices: list[VoiceProfile] = []
+    for item in catalog:
+        folder = STUDIO_VOICES_DIR / item["id"]
+        samples = {e: str(folder / f"{e}.flac") for e in item["texts"] if (folder / f"{e}.flac").exists()}
+        if "calm" not in samples:
+            continue
+        voices.append(
+            VoiceProfile(
+                voice_id=f"studio_{item['id']}",
+                name=item["name"],
+                source="builtin_studio",
+                description=item["description"],
+                language_hint="ru",
+                reference_wav=samples["calm"],
+                reference_text=item["texts"]["calm"],
+                emotion_samples=samples,
+                emotion_texts={e: item["texts"][e] for e in samples},
+                gender=item["gender"],
+                style=item["style"],
+            )
+        )
+    return tuple(voices)
+
+
+BUILTIN_VOICES = _load_studio_voices() + BUILTIN_VOICES
 
 
 class VoiceLibrary:
@@ -195,6 +255,40 @@ class VoiceLibrary:
                 if v.has_reference_audio or v.source == "builtin_chatterbox"
             ]
         return all_voices
+
+    def suggest_voice(self, text: str, *, engine: str | None = None) -> VoiceProfile:
+        """Подбирает встроенный голос под содержание текста и пол рассказчика."""
+        voices = [v for v in self.list_voices(engine) if v.source.startswith("builtin_")]
+        voices = [v for v in voices if v.style] or voices
+        if not voices:
+            raise ValueError("Для этого движка нет встроенных голосов. Выберите голос из списка.")
+        gender, style = speaker_gender(text), text_style(text)
+
+        def score(voice: VoiceProfile) -> int:
+            return 2 * (gender is not None and voice.gender == gender) + (voice.style == style)
+
+        return max(voices, key=score)
+
+    def cast_characters(
+        self,
+        characters: list[str],
+        available: list[VoiceProfile],
+        existing: dict[str, str] | None = None,
+        genders: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        """Раздаёт персонажам разные голоса подходящего пола, сохраняя уже сделанный выбор."""
+        valid_ids = {v.voice_id for v in available}
+        cast = {c: v for c, v in (existing or {}).items() if c in characters and v in valid_ids}
+        usage = {vid: list(cast.values()).count(vid) for vid in valid_ids}
+        for name in characters:
+            if name in cast:
+                continue
+            gender = (genders or {}).get(name) or character_gender(name)
+            pool = [v for v in available if gender and v.gender == gender] or available
+            chosen = min(pool, key=lambda v: usage[v.voice_id])
+            cast[name] = chosen.voice_id
+            usage[chosen.voice_id] += 1
+        return {name: cast[name] for name in characters}
 
     def get_voice(self, voice_id: str) -> VoiceProfile:
         for b in BUILTIN_VOICES:

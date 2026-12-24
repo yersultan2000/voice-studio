@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import importlib.metadata
 import json
 import os
 import re
+import shutil
 import site
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 from voice_studio.config import MODEL_DOWNLOAD_MIN_FREE_GB, StudioConfig
 
@@ -62,7 +65,9 @@ class IsolatedEnvSpec:
     @property
     def fingerprint(self) -> str:
         packages = (*self.deps_packages, "--no-deps", *self.no_deps_packages)
-        return hashlib.sha256("\n".join(packages).encode()).hexdigest()[:16]
+        # Окружение собрано под конкретные Python и PyTorch: с другими его надо ставить заново
+        host = (sys.version.split()[0], *(f"{n}=={v}" for n, v in host_torch_versions().items()))
+        return hashlib.sha256("\n".join((*packages, *host)).encode()).hexdigest()[:16]
 
 
 ENV_SPECS: dict[str, IsolatedEnvSpec] = {
@@ -322,14 +327,15 @@ class IsolatedEnvManager:
             installed = self.marker_path(env_name).read_text(encoding="utf-8").strip()
         except OSError:
             return False
-        # Состав окружения изменился после обновления студии: ставим заново даже в живой сессии
-        return installed == ENV_SPECS[env_name].fingerprint and self._probe_error(env_name) is None
+        # Метка пишется только после удачного импорта, поэтому повторять его (до минуты) не нужно.
+        # Если состав окружения изменился после обновления студии, ставим заново даже в живой сессии.
+        return installed == ENV_SPECS[env_name].fingerprint
 
     def _probe_error(self, env_name: str) -> str | None:
         """Импортирует пакет в отдельном процессе; возвращает конец текста ошибки или None."""
         cmd = [sys.executable, "-c", (
-            "from voice_studio.core.torch_compat import restore_removed_torch_api; "
-            f"restore_removed_torch_api(); import {ENV_SPECS[env_name].probe_module}"
+            "from voice_studio.core.torch_compat import hide_host_kernels, restore_removed_torch_api; "
+            f"hide_host_kernels(); restore_removed_torch_api(); import {ENV_SPECS[env_name].probe_module}"
         )]
         try:
             # Первый импорт torch на холодном диске Colab занимает десятки секунд
@@ -344,6 +350,15 @@ class IsolatedEnvManager:
             return "импорт не завершился за 240 секунд"
         return None if res.returncode == 0 else (res.stderr or "")[-600:]
 
+    @contextmanager
+    def _install_lock(self, env_name: str) -> Iterator[None]:
+        """Фоновая подготовка и сама озвучка не должны ставить одно окружение одновременно."""
+        env_dir = self.config.envs_dir / env_name
+        env_dir.mkdir(parents=True, exist_ok=True)
+        with (env_dir / ".lock").open("w") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            yield
+
     def ensure_installed(
         self,
         env_name: str,
@@ -351,6 +366,10 @@ class IsolatedEnvManager:
     ) -> Path:
         if env_name not in ENV_SPECS:
             raise KeyError(f"Неизвестное окружение: {env_name}")
+        with self._install_lock(env_name):
+            return self._ensure_installed(env_name, progress_cb)
+
+    def _ensure_installed(self, env_name: str, progress_cb: Callable[[str], None] | None) -> Path:
         spec = ENV_SPECS[env_name]
         target_dir = self.site_packages_dir(env_name)
 
@@ -407,6 +426,10 @@ class IsolatedEnvManager:
             constraints.write_text(
                 "".join(f"{n}=={v}\n" for n, v in host_torch.items()), encoding="utf-8"
             )
+            pins = self._resolve_with_uv(packages, constraints)
+            if pins is not None:
+                self._pip_install_target(target_dir, pins, no_deps=True)
+                return
             report_path = Path(tmp) / "report.json"
             cmd = [
                 sys.executable, "-m", "pip", "install", "--dry-run", "--quiet",
@@ -424,12 +447,37 @@ class IsolatedEnvManager:
         )
 
     @staticmethod
+    def _resolve_with_uv(packages: list[str], constraints: Path) -> list[str] | None:
+        """Подбирает версии через uv за секунды; None, если uv нет или он не справился (тогда работает pip)."""
+        uv = shutil.which("uv")
+        if uv is None:
+            return None
+        cmd = [
+            uv, "pip", "compile", "-", "--quiet", "--no-header", "--no-annotate",
+            "--python", sys.executable, "--constraint", str(constraints),
+        ]
+        proc = subprocess.run(cmd, input="\n".join(packages), capture_output=True, text=True, timeout=300)
+        if proc.returncode != 0:
+            return None
+        lines = [line.split(";")[0].strip() for line in proc.stdout.splitlines()]
+        return [line for line in lines if line and not _HOST_CUDA_STACK_RE.match(line.split("==")[0])]
+
+    @staticmethod
     def _pip_install_target(
         target_dir: Path,
         packages: list[str],
         *,
         no_deps: bool,
     ) -> None:
+        uv = shutil.which("uv")
+        if uv is not None and no_deps:
+            uv_cmd = [
+                uv, "pip", "install", "--quiet", "--upgrade", "--no-deps",
+                "--python", sys.executable, "--target", str(target_dir), *packages,
+            ]
+            # При неудаче (например, пакет запрещает эту версию Python) ниже сработает обычный pip
+            if subprocess.run(uv_cmd, capture_output=True, text=True, timeout=1800).returncode == 0:
+                return
         cmd = [
             sys.executable,
             "-m",

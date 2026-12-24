@@ -102,14 +102,14 @@ def test_full_ui_has_all_sections_and_uses_saved_engine(svc) -> None:
     pytest.importorskip("gradio")
     from voice_studio.ui.app import build_gradio_app
 
-    svc.preferences.update(default_engine="chatterbox_v3")
+    svc.preferences.update(default_engine="qwen_custom")
     config = build_gradio_app(svc).get_config_file()
     components = config["components"]
     tabs = {c["props"].get("label") for c in components if c["type"] == "tabitem"}
     assert {"Звуковой эффект", "Музыка", "Сравнение", "История"} <= tabs
     values = {c["props"].get("label"): c["props"].get("value") for c in components}
     for label in ("Движок синтеза", "Движок синтеза диалога", "Движок синтеза дубляжа"):
-        assert values[label] == "chatterbox_v3"
+        assert values[label] == "qwen_custom"
     source = inspect.getsource(build_gradio_app)
     assert "подключается на этапе" not in source
 

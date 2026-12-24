@@ -5,6 +5,8 @@ from __future__ import annotations
 import html
 import inspect
 import shutil
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,15 +24,20 @@ from voice_studio.services.sound_service import MAX_VARIANTS, SoundJobOutput, So
 from voice_studio.services.tts_service import StudioTTSService
 from voice_studio.ui.theme import STUDIO_CSS
 from voice_studio.voices.library import (
+    AUTO_VOICE_ID,
     EMOTION_LABELS_RU,
+    STUDIO_VOICES_DIR,
     SUPPORTED_EMOTION_SLOTS,
     ConsentRequiredError,
 )
 
 ENGINE_CHOICES: list[tuple[str, str]] = [
-    ("Qwen3-TTS (Готовые голоса + Клон)", "qwen_custom"),
-    ("Chatterbox Multilingual V3 (Экспрессия + Клон)", "chatterbox_v3"),
+    ("Chatterbox V3 (быстрее загружается)", "chatterbox_v3"),
+    ("Qwen3-TTS (точнее следует описанию стиля)", "qwen_custom"),
 ]
+
+# Легче и быстрее загружается, говорит по-русски без акцента и передаёт эмоцию образца
+DEFAULT_ENGINE = "chatterbox_v3"
 
 VC_ENGINE_CHOICES: list[tuple[str, str]] = [
     ("Chatterbox VC (S3Gen zero-shot, точная интонация)", "chatterbox_vc"),
@@ -124,12 +131,17 @@ def _voice_choices(service: StudioTTSService, engine: str | None = None) -> list
             if v.supports_qwen_custom or v.has_reference_audio
         ]
     tag_map = {
-        "builtin_qwen": "студия",
+        "builtin_studio": "8 эмоций",
+        "builtin_qwen": "Qwen",
         "builtin_chatterbox": "база",
         "designed": "дизайн",
         "cloned": "клон",
     }
     return [(f"{v.name} [{tag_map.get(v.source, v.source)}]", v.voice_id) for v in voices]
+
+
+def _with_auto_voice(choices: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    return [("Подобрать голос под текст", AUTO_VOICE_ID), *choices]
 
 
 def _custom_voice_choices(service: StudioTTSService) -> list[tuple[str, str]]:
@@ -227,6 +239,11 @@ def _format_dubbing_segment_choices(project: DubbingProject) -> list[tuple[str, 
     return out
 
 
+def _default_engine(svc: StudioTTSService) -> str:
+    saved = str(svc.preferences.load().get("default_engine", DEFAULT_ENGINE))
+    return saved if saved in {value for _, value in ENGINE_CHOICES} else DEFAULT_ENGINE
+
+
 def build_gradio_app(service: StudioTTSService | None = None) -> Any:
     """Создаёт одноколоночное приложение Gradio для мобильного экрана 360–430 px."""
     import os
@@ -240,9 +257,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
     dub = DubbingService(svc)
     snd = SoundService(svc)
     cmp = ComparisonService(svc)
-    saved_engine = str(svc.preferences.load().get("default_engine", "qwen_custom"))
-    if saved_engine not in {value for _, value in ENGINE_CHOICES}:
-        saved_engine = "qwen_custom"
+    saved_engine = _default_engine(svc)
 
     blocks_kwargs: dict[str, Any] = {"title": "ДУБЛЬ — Студия речевого монтажа"}
     if "analytics_enabled" in inspect.signature(gr.Blocks.__init__).parameters:
@@ -280,10 +295,18 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 initial_voices = _voice_choices(svc, saved_engine)
                 default_voice_val = initial_voices[0][1] if initial_voices else None
                 tts_voice = gr.Dropdown(
-                    choices=initial_voices,
-                    value=default_voice_val,
+                    choices=_with_auto_voice(initial_voices),
+                    value=AUTO_VOICE_ID,
                     label="Голос",
                 )
+                with gr.Accordion("Послушать голос до озвучки", open=False):
+                    tts_sample_emotion = gr.Dropdown(
+                        choices=EMOTION_DROPDOWN_CHOICES,
+                        value="calm",
+                        label="Эмоция образца",
+                    )
+                    tts_sample_audio = gr.Audio(label="Образец выбранного голоса", type="filepath", interactive=False)
+                    tts_sample_note = gr.HTML(_status_html("Выберите голос в списке выше, и образец появится здесь."))
                 tts_quality = gr.Radio(
                     choices=QUALITY_MODE_CHOICES,
                     value="fast",
@@ -300,6 +323,14 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     placeholder=(
                         "Введите текст на русском или английском. "
                         "Ударение: знак + перед гласной (з+амок), эмоция: [злой], пауза: [пауза 0.6с]."
+                    ),
+                )
+                tts_auto_emotion = gr.Checkbox(
+                    value=True,
+                    label="Подбирать эмоцию каждой фразы по смыслу",
+                    info=(
+                        "Задать вручную: [радостный], [грустный], [злой], [испуганный], [удивлённый], [нежный], "
+                        "[шёпот], [спокойный]. Тег действует до следующего, [авто] возвращает подбор."
                     ),
                 )
 
@@ -575,7 +606,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                         emo_slot_dropdown = gr.Dropdown(
                             choices=EMOTION_DROPDOWN_CHOICES,
                             value="angry",
-                            label="Эмоция для загрузки образца ([спокойный], [злой], [грустный], [радостный], [шёпот])",
+                            label="Эмоция образца",
                         )
                         emo_audio_in = gr.Audio(
                             label="Образец голоса в выбранной эмоции (3–30 сек)",
@@ -1155,11 +1186,27 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
         # --- Обработчики ОЗВУЧКИ ---
 
         def _on_engine_change(engine_val: str) -> Any:
-            choices = _voice_choices(svc, engine_val)
-            val = choices[0][1] if choices else None
-            return gr.update(choices=choices, value=val)
+            return gr.update(choices=_with_auto_voice(_voice_choices(svc, engine_val)), value=AUTO_VOICE_ID)
 
         tts_engine.change(_on_engine_change, inputs=[tts_engine], outputs=[tts_voice])
+
+        def _on_voice_sample(voice_val: str, emotion_val: str) -> tuple[str | None, str]:
+            if not voice_val or voice_val == AUTO_VOICE_ID:
+                return None, _status_html("Студия сама выберет голос по тексту. Для образца выберите голос в списке.")
+            voice = svc.voices.get_voice(voice_val)
+            sample = voice.resolve_reference_for_emotion(emotion_val)
+            if sample is None:
+                return None, _status_html(f"{voice.description} Готового образца у этого голоса нет.")
+            has_emotion = sample == voice.emotion_samples.get(emotion_val)
+            note = "" if has_emotion else " Такой эмоции у голоса нет, звучит обычный образец."
+            return sample, _status_html(voice.description + note)
+
+        for sample_trigger in (tts_voice, tts_sample_emotion):
+            sample_trigger.change(
+                _on_voice_sample,
+                inputs=[tts_voice, tts_sample_emotion],
+                outputs=[tts_sample_audio, tts_sample_note],
+            )
 
         def _on_preview_text(
             raw_txt: str,
@@ -1168,6 +1215,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             yo_val: bool,
             dict_val: bool,
             pause_val: int,
+            auto_emo_val: bool,
         ) -> tuple[str, str]:
             try:
                 prepared, chunks = svc.preview_text(
@@ -1177,21 +1225,17 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     restore_yo=yo_val,
                     apply_dictionary=dict_val,
                     sentence_pause_ms=int(pause_val),
-                )
-                emo_note = (
-                    f", эмоция: {EMOTION_LABELS_RU.get(prepared.detected_emotion, prepared.detected_emotion)}"
-                    if prepared.detected_emotion
-                    else ""
+                    auto_emotion=bool(auto_emo_val),
                 )
                 lines = [
-                    f"[{c.index + 1}/{len(chunks)}] {c.inspector_text}"
+                    f"[{c.index + 1}/{len(chunks)}] {EMOTION_LABELS_RU.get(c.emotion or '', 'Обычный')}: {c.inspector_text}"
                     + (f"  (пауза {c.pause_after_ms} мс)" if c.pause_after_ms else "")
                     for c in chunks
                 ]
                 return (
                     "\n".join(lines),
                     _status_html(
-                        f"Текст подготовлен: язык {prepared.language.upper()}, фрагментов: {len(chunks)}{emo_note}."
+                        f"Текст подготовлен: язык {prepared.language.upper()}, фрагментов: {len(chunks)}."
                     ),
                 )
             except Exception as exc:
@@ -1199,7 +1243,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
 
         btn_preview_text.click(
             _on_preview_text,
-            inputs=[tts_text, tts_lang, tts_engine, tts_restore_yo, tts_use_dict, tts_pause],
+            inputs=[tts_text, tts_lang, tts_engine, tts_restore_yo, tts_use_dict, tts_pause, tts_auto_emotion],
             outputs=[tts_prepared_preview, tts_status],
         )
 
@@ -1226,6 +1270,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             stab_val: float,
             expr_val: float,
             style_val: str,
+            auto_emo_val: bool,
             yo_val: bool,
             dict_val: bool,
             mp3_val: bool,
@@ -1245,6 +1290,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     stability=float(stab_val),
                     expressiveness=float(expr_val),
                     style_instruct=style_val,
+                    auto_emotion=bool(auto_emo_val),
                     restore_yo=bool(yo_val),
                     apply_dictionary=bool(dict_val),
                     export_mp3=bool(mp3_val),
@@ -1257,7 +1303,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 )
                 mode_label = "Максимум (4 дубля)" if qual_val == "maximum" else "Быстро"
                 msg = (
-                    f"Готово [{mode_label}]: {out.stats.duration_sec:.1f} сек | "
+                    f"Готово [{mode_label}]: {out.stats.duration_sec:.1f} сек | Голос: {out.voice_used.name} | "
                     f"Громкость {out.stats.lufs:.1f} LUFS | Пик {out.stats.peak_dbfs:.1f} dBFS | "
                     f"Фрагментов: {out.total_chunks}{resume_note}"
                 )
@@ -1314,6 +1360,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 tts_stability,
                 tts_expressiveness,
                 tts_style,
+                tts_auto_emotion,
                 tts_restore_yo,
                 tts_use_dict,
                 tts_export_mp3,
@@ -1920,7 +1967,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 return (
                     _status_html(msg),
                     str(report.cleaned_path),
-                    gr.update(choices=eng_choices, value=profile.voice_id),
+                    gr.update(choices=_with_auto_voice(eng_choices), value=profile.voice_id),
                     gr.update(choices=all_c, value=profile.voice_id),
                     gr.update(choices=custom_c, value=profile.voice_id),
                     gr.update(choices=eng_choices),
@@ -2048,7 +2095,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     _status_html(
                         f"Вариант {chosen.variant_index} сохранён в библиотеку как «{profile.name}»."
                     ),
-                    gr.update(choices=eng_c, value=profile.voice_id),
+                    gr.update(choices=_with_auto_voice(eng_c), value=profile.voice_id),
                     gr.update(choices=all_c, value=profile.voice_id),
                     gr.update(choices=custom_c, value=profile.voice_id),
                     gr.update(choices=eng_c),
@@ -2108,7 +2155,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             custom_c = _custom_voice_choices(svc)
             return (
                 gr.update(choices=all_c, value=all_c[0][1] if all_c else None),
-                gr.update(choices=eng_c, value=eng_c[0][1] if eng_c else None),
+                gr.update(choices=_with_auto_voice(eng_c), value=AUTO_VOICE_ID),
                 gr.update(choices=custom_c, value=custom_c[0][1] if custom_c else None),
                 gr.update(choices=eng_c),
                 gr.update(choices=all_c, value=all_c[0][1] if all_c else None),
@@ -2145,7 +2192,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 custom_c = _custom_voice_choices(svc)
                 return (
                     gr.update(choices=all_c, value=all_c[0][1] if all_c else None),
-                    gr.update(choices=eng_c, value=eng_c[0][1] if eng_c else None),
+                    gr.update(choices=_with_auto_voice(eng_c), value=AUTO_VOICE_ID),
                     gr.update(choices=custom_c, value=custom_c[0][1] if custom_c else None),
                     gr.update(choices=eng_c),
                     gr.update(choices=all_c, value=all_c[0][1] if all_c else None),
@@ -3147,16 +3194,30 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
     return demo
 
 
+def _warm_up(svc: StudioTTSService) -> None:
+    started = time.monotonic()
+    try:
+        svc.warm_up(_default_engine(svc))
+        print(f"Модель озвучки готова к работе ({time.monotonic() - started:.0f} с).")
+    except Exception as exc:
+        # Та же ошибка с пояснением появится в интерфейсе, когда пользователь нажмёт «Озвучить»
+        print(f"Не удалось подготовить модель заранее: {exc}")
+
+
 def launch_studio(
     service: StudioTTSService | None = None,
     *,
     share: bool = True,
     inline: bool = True,
     server_port: int | None = None,
+    warm_up: bool = True,
 ) -> Any:
     """Запускает Gradio внутри ноутбука Google Colab (плюс публичная ссылка для полноэкранного телефона)."""
     svc = service or StudioTTSService()
     demo = build_gradio_app(svc)
+    if warm_up:
+        # Пока открывается страница, модель уже скачивается и загружается
+        threading.Thread(target=_warm_up, args=(svc,), daemon=True).start()
     launch_sig = inspect.signature(demo.launch).parameters
     launch_kwargs: dict[str, Any] = {
         "share": share,
@@ -3171,5 +3232,6 @@ def launch_studio(
         launch_kwargs["allowed_paths"] = [
             str(svc.config.root_dir),
             str(svc.config.cache_dir),
+            str(STUDIO_VOICES_DIR),
         ]
     return demo.launch(**launch_kwargs)

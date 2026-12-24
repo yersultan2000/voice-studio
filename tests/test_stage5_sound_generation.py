@@ -198,6 +198,7 @@ def test_dependencies_are_installed_without_second_torch(svc, tmp_path, monkeypa
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(env_module, "host_torch_versions", lambda: {"torch": "2.10.0"})
+    monkeypatch.setattr(env_module.shutil, "which", lambda name: None)  # без uv работает pip
     monkeypatch.setattr(env_module.subprocess, "run", fake_run)
     monkeypatch.setattr(
         IsolatedEnvManager,

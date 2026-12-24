@@ -57,6 +57,36 @@ EMOTION_ALIASES: dict[str, str] = {
     "шёпотом": "whisper",
     "шепотом": "whisper",
     "whisper": "whisper",
+    "испуганный": "fear",
+    "испуганно": "fear",
+    "страх": "fear",
+    "fear": "fear",
+    "scared": "fear",
+    "удивлённый": "surprise",
+    "удивленный": "surprise",
+    "удивлённо": "surprise",
+    "удивленно": "surprise",
+    "surprise": "surprise",
+    "surprised": "surprise",
+    "нежный": "tender",
+    "нежно": "tender",
+    "ласково": "tender",
+    "tender": "tender",
+    # Возвращает выбор эмоции по смыслу после ручного тега
+    "авто": "auto",
+    "auto": "auto",
+}
+
+EMOTION_TAGS_RU: dict[str, str] = {
+    "calm": "спокойный",
+    "angry": "злой",
+    "sad": "грустный",
+    "happy": "радостный",
+    "fear": "испуганный",
+    "surprise": "удивлённый",
+    "tender": "нежный",
+    "whisper": "шёпот",
+    "auto": "авто",
 }
 
 CHATTERBOX_PARALINGUISTIC_TAGS = {"laugh", "chuckle", "sigh", "cough", "gasp"}
@@ -65,7 +95,7 @@ CHATTERBOX_PARALINGUISTIC_TAGS = {"laugh", "chuckle", "sigh", "cough", "gasp"}
 @dataclass
 class PreparedText:
     raw_text: str
-    normalized_canonical: str  # с каноническими U+0301 и маркерами [[PAUSE:ms]]
+    normalized_canonical: str  # с каноническими U+0301 и маркерами [[PAUSE:ms]] и [[EMO:имя]]
     engine_text: str           # готовый текст под выбранный движок (без маркеров пауз)
     inspector_text: str        # наглядный вид с «+» перед ударными гласными и паузами
     language: str
@@ -372,7 +402,7 @@ class TextNormalizer:
         stress_mode = ENGINE_STRESS_MAP.get(engine, EngineStressMode.QWEN_DEFAULT)
         # Для движка убираем служебные маркеры пауз (сами паузы вставляет chunker как тишину),
         # чтобы модель гарантированно не пыталась их произнести.
-        without_pause_tokens = re.sub(r"\s*\[\[PAUSE:\d+\]\]\s*", " ", working).strip()
+        without_pause_tokens = re.sub(r"\s*\[\[(?:PAUSE:\d+|EMO:\w+)\]\]\s*", " ", working).strip()
         without_pause_tokens = re.sub(r"\s{2,}", " ", without_pause_tokens)
 
         engine_text = format_stress_for_engine(without_pause_tokens, stress_mode.value)
@@ -382,6 +412,11 @@ class TextNormalizer:
             lambda m: f"[пауза {int(m.group(1))}мс]",
             inspector_preview,
         )
+        inspector_preview = re.sub(
+            r"\s*\[\[EMO:(\w+)\]\]\s*",
+            lambda m: f" [{EMOTION_TAGS_RU[m.group(1)]}] ",
+            inspector_preview,
+        ).strip()
 
         return PreparedText(
             raw_text=raw,
@@ -422,14 +457,15 @@ class TextNormalizer:
             nonlocal detected_emotion
             full = match.group(0)
             inner = match.group(1).strip()
-            if inner.startswith("[PAUSE:") or inner.startswith("PAUSE:"):
+            if inner.startswith("PAUSE:"):
                 return full
             key = inner.lower()
             if key in EMOTION_ALIASES:
-                if detected_emotion is None:
-                    detected_emotion = EMOTION_ALIASES[key]
-                # Тег эмоции никогда не читается вслух
-                return " "
+                emotion = EMOTION_ALIASES[key]
+                if detected_emotion is None and emotion != "auto":
+                    detected_emotion = emotion
+                # Тег не читается вслух: chunker переключает по нему подачу следующих фраз
+                return f" [[EMO:{emotion}]] "
             if key in CHATTERBOX_PARALINGUISTIC_TAGS:
                 if engine == "chatterbox_v3":
                     return f"[{key}]"

@@ -286,7 +286,7 @@ def test_full_video_dubbing_pipeline_editable_translation_resume_and_mp4(tmp_pat
     iso_mock = _MockIsolator()
     whisper_mock = _MockEnglishWhisper()
     tr_mock = _MockQwenTranslator()
-    tts_mock = _SyntheticTestAdapter("qwen_custom", "Mock Qwen TTS", freq_hz=195.0)
+    tts_mock = _SyntheticTestAdapter("qwen_base", "Mock Qwen TTS", freq_hz=195.0)
 
     svc.model_manager.register(iso_mock)
     svc.model_manager.register(whisper_mock)
@@ -360,7 +360,7 @@ def test_dubbing_maximum_mode_take_selection_and_resume_without_ffmpeg(tmp_path:
     iso_mock = _MockIsolator()
     whisper_mock = _MockEnglishWhisper()
     tr_mock = _MockQwenTranslator()
-    tts_mock = _SyntheticTestAdapter("qwen_custom", "Mock Qwen TTS", freq_hz=195.0)
+    tts_mock = _SyntheticTestAdapter("qwen_base", "Mock Qwen TTS", freq_hz=195.0)
 
     class _MockSim:
         adapter_id = "speaker_sim"

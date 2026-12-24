@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
 import soundfile as sf
 
-from voice_studio.adapters.base import BaseTTSAdapter, SynthesisRequest, VoiceDesignCandidate
+from voice_studio.adapters.base import BaseTTSAdapter, SynthesisRequest, SynthesisResult, VoiceDesignCandidate
 from voice_studio.adapters.chatterbox_tts import ChatterboxMultilingualV3Adapter
 from voice_studio.adapters.qwen_tts import (
     Qwen3TTSBaseCloneAdapter,
@@ -50,9 +51,10 @@ from voice_studio.quality.take_selector import (
     select_best_take,
 )
 from voice_studio.text.chunker import TextChunk, split_text_to_chunks
+from voice_studio.text.emotion import EmotionDetector
 from voice_studio.text.normalizer import PreparedText, TextNormalizer
 from voice_studio.text.pronunciation import PronunciationDictionary
-from voice_studio.voices.library import VoiceLibrary, VoiceProfile, resolve_emotion_prosody
+from voice_studio.voices.library import AUTO_VOICE_ID, VoiceLibrary, VoiceProfile, resolve_emotion_prosody
 
 DEFAULT_DESIGN_PREVIEW_RU = (
     "Здравствуйте! Это пробная запись нового голоса в студии Дубль. "
@@ -81,6 +83,23 @@ class TTSJobOutput:
     takes: list[TakeCandidate] | None = None
 
 
+def synthesize_plausible(adapter: BaseTTSAdapter, request: SynthesisRequest) -> SynthesisResult:
+    """
+    Изредка модель обрывает фразу или добавляет в конец лишние звуки. Это видно по длительности:
+    такой фрагмент пересчитывается один раз, и остаётся вариант с более правдоподобным темпом речи.
+    """
+    letters = sum(c.isalnum() for c in request.text)
+    result = adapter.synthesize(request)
+    if letters < 12 or 6.0 <= _letters_per_second(result, letters) <= 24.0:
+        return result
+    retry = adapter.synthesize(replace(request, seed=(request.seed or 500) + 7919))
+    return min((result, retry), key=lambda r: abs(math.log(_letters_per_second(r, letters) / 13.0)))
+
+
+def _letters_per_second(result: SynthesisResult, letters: int) -> float:
+    return letters / max(0.05, np.asarray(result.audio).size / float(result.sample_rate))
+
+
 class StudioTTSService:
     """Единый фасад озвучки, подготовки текста, дизайна и клонирования голосов."""
 
@@ -97,6 +116,7 @@ class StudioTTSService:
         self.dictionary = PronunciationDictionary(self.config.pronunciation_dict_path)
         self.normalizer = TextNormalizer(self.dictionary)
         self.voices = VoiceLibrary(self.config)
+        self.emotions = EmotionDetector(self.config.cache_dir, use_model=register_default_adapters)
         self.history = HistoryStore(self.config)
         self.checkpoints = CheckpointStore(self.config)
         self.preferences = PreferencesStore(self.config)
@@ -146,6 +166,18 @@ class StudioTTSService:
             return "chatterbox_v3"
         return requested_engine
 
+    def detect_emotions(self, texts: list[str], language: str = "auto") -> list[str]:
+        """Эмоция каждой фразы по смыслу. Язык `auto` определяется по всем фразам сразу."""
+        if not texts:
+            return []
+        lang = self.normalizer.detect_language(" ".join(texts)) if language in ("auto", "") else language
+        return self.emotions.detect(texts, lang)
+
+    def warm_up(self, engine: str) -> None:
+        """Заранее ставит и загружает модель, чтобы первая озвучка началась без ожидания."""
+        self.model_manager.acquire("qwen_base" if engine == "qwen_custom" else engine)
+        self.emotions.load()
+
     def preview_text(
         self,
         text: str,
@@ -156,6 +188,7 @@ class StudioTTSService:
         apply_dictionary: bool = True,
         max_chunk_chars: int = 240,
         sentence_pause_ms: int = 280,
+        auto_emotion: bool = True,
     ) -> tuple[PreparedText, list[TextChunk]]:
         if not text or not text.strip():
             raise ValueError("Введите текст для подготовки и озвучки.")
@@ -172,6 +205,7 @@ class StudioTTSService:
             max_chars=max_chunk_chars,
             sentence_pause_ms=sentence_pause_ms,
             paragraph_pause_ms=max(sentence_pause_ms + 260, int(sentence_pause_ms * 1.9)),
+            emotion_fn=(lambda units: self.emotions.detect(units, prepared.language)) if auto_emotion else None,
         )
         return prepared, chunks
 
@@ -188,6 +222,7 @@ class StudioTTSService:
         stability: float = 0.65,
         expressiveness: float = 0.50,
         style_instruct: str = "",
+        auto_emotion: bool = True,
         restore_yo: bool = True,
         apply_dictionary: bool = True,
         export_mp3: bool = False,
@@ -205,7 +240,11 @@ class StudioTTSService:
             raise ValueError("Поле текста пустое. Введите текст на русском или английском языке.")
 
         self.config.require_disk_space()
-        voice = self.voices.get_voice(voice_id)
+        voice = (
+            self.voices.suggest_voice(text, engine="chatterbox_v3" if engine == "chatterbox_v3" else None)
+            if voice_id == AUTO_VOICE_ID
+            else self.voices.get_voice(voice_id)
+        )
         actual_engine = self.resolve_engine_for_voice(engine, voice)
         is_max = quality_mode == "maximum"
 
@@ -216,32 +255,47 @@ class StudioTTSService:
             restore_yo=restore_yo,
             apply_dictionary=apply_dictionary,
             sentence_pause_ms=sentence_pause_ms,
+            auto_emotion=auto_emotion,
         )
         if not chunks:
             raise ValueError("После очистки служебных тегов не осталось текста для озвучки.")
 
-        eff_style, eff_expr = resolve_emotion_prosody(
-            prepared.detected_emotion,
-            prepared.language,
-            base_style_instruct=style_instruct,
-            base_expressiveness=expressiveness,
-        )
-        ref_wav = voice.resolve_reference_for_emotion(prepared.detected_emotion)
-        ref_txt = voice.resolve_reference_text_for_emotion(prepared.detected_emotion)
         cross_lingual = bool(
-            ref_wav
+            voice.has_reference_audio
             and voice.language_hint
             and voice.language_hint.lower()[:2] != prepared.language.lower()[:2]
         )
 
+        def build_request(chunk: TextChunk, take_stability: float, take_seed: int | None) -> SynthesisRequest:
+            """Подача и образец голоса берутся под эмоцию именно этого фрагмента."""
+            style, expr = resolve_emotion_prosody(
+                chunk.emotion,
+                prepared.language,
+                base_style_instruct=style_instruct,
+                base_expressiveness=expressiveness,
+            )
+            return SynthesisRequest(
+                text=chunk.engine_text,
+                language=prepared.language,
+                speaker_id=voice.qwen_speaker_id,
+                reference_wav=voice.resolve_reference_for_emotion(chunk.emotion),
+                reference_text=voice.resolve_reference_text_for_emotion(chunk.emotion),
+                style_instruct=style,
+                stability=take_stability,
+                expressiveness=expr,
+                seed=take_seed,
+                extra={"cross_lingual_clone": cross_lingual},
+            )
+
         params_fp = {
             "quality_mode": "maximum" if is_max else "fast",
             "stability": round(float(stability), 3),
-            "expressiveness": round(float(eff_expr), 3),
-            "style_instruct": eff_style.strip(),
+            "expressiveness": round(float(expressiveness), 3),
+            "style_instruct": style_instruct.strip(),
             "sentence_pause_ms": int(sentence_pause_ms),
             "speed": round(float(speed), 3),
-            "emotion": prepared.detected_emotion or "",
+            "auto_emotion": bool(auto_emotion),
+            "emotions": [c.emotion or "" for c in chunks],
         }
         job_id = explicit_job_id or self.checkpoints.compute_job_id(
             engine=actual_engine,
@@ -259,6 +313,7 @@ class StudioTTSService:
                 "engine_text": c.engine_text,
                 "inspector_text": c.inspector_text,
                 "pause_after_ms": c.pause_after_ms,
+                "emotion": c.emotion,
             }
             for c in chunks
         ]
@@ -307,20 +362,7 @@ class StudioTTSService:
                         frac = 0.12 + 0.76 * (c_idx / max(1, total))
                         progress_cb(frac, f"Озвучка фрагмента {c_idx + 1} из {total}...")
                     c_seed = (seed + c_idx) if seed is not None else None
-                    res = adapter.synthesize(
-                        SynthesisRequest(
-                            text=chunk.engine_text,
-                            language=prepared.language,
-                            speaker_id=voice.qwen_speaker_id,
-                            reference_wav=ref_wav,
-                            reference_text=ref_txt,
-                            style_instruct=eff_style,
-                            stability=stability,
-                            expressiveness=eff_expr,
-                            seed=c_seed,
-                            extra={"cross_lingual_clone": cross_lingual},
-                        )
-                    )
+                    res = synthesize_plausible(adapter, build_request(chunk, stability, c_seed))
                     chunk_wav_path = job_dir / f"chunk_{c_idx:04d}.wav"
                     sf.write(str(chunk_wav_path), res.audio, res.sample_rate, subtype="PCM_16")
                     self.checkpoints.mark_chunk_done(ckpt, c_idx, chunk_wav_path)
@@ -336,20 +378,7 @@ class StudioTTSService:
                             )
                         t_seed = int(base_s) + c_idx * 89 + t_num * 29
                         t_stab = _MAX_STABILITY_STEPS[(t_num - 1) % len(_MAX_STABILITY_STEPS)]
-                        res = adapter.synthesize(
-                            SynthesisRequest(
-                                text=chunk.engine_text,
-                                language=prepared.language,
-                                speaker_id=voice.qwen_speaker_id,
-                                reference_wav=ref_wav,
-                                reference_text=ref_txt,
-                                style_instruct=eff_style,
-                                stability=t_stab,
-                                expressiveness=eff_expr,
-                                seed=t_seed,
-                                extra={"cross_lingual_clone": cross_lingual},
-                            )
-                        )
+                        res = adapter.synthesize(build_request(chunk, t_stab, t_seed))
                         t_audio, t_stats = master_voice_audio(
                             res.audio,
                             res.sample_rate,
@@ -401,7 +430,10 @@ class StudioTTSService:
                     progress_cb=(lambda m: progress_cb(0.80, m)) if progress_cb else None,
                 )
                 for c_idx, c_takes in all_chunk_takes.items():
-                    scores = sim_ad.score_takes([t.wav_path for t in c_takes], reference_wav=ref_wav)
+                    scores = sim_ad.score_takes(
+                        [t.wav_path for t in c_takes],
+                        reference_wav=voice.resolve_reference_for_emotion(chunks[c_idx].emotion),
+                    )
                     for tk, sc in zip(c_takes, scores):
                         tk.voice_similarity = round(float(sc), 4)
                     best_i = select_best_take(c_takes)
@@ -504,6 +536,7 @@ class StudioTTSService:
             stability=float(params.get("stability", 0.65)),
             expressiveness=float(params.get("expressiveness", 0.50)),
             style_instruct=str(params.get("style_instruct", "")),
+            auto_emotion=bool(params.get("auto_emotion", False)),
             export_mp3=export_mp3,
             resume_if_exists=True,
             explicit_job_id=ckpt.job_id,

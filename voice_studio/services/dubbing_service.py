@@ -11,7 +11,7 @@ import json
 import shutil
 import zipfile
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 import soundfile as sf
@@ -26,6 +26,7 @@ from voice_studio.audio.media import (
     mux_video_with_audio_mp4,
     probe_media_info,
 )
+from voice_studio.audio.pitch import voice_gender
 from voice_studio.audio.postprocess import export_audio, measure_integrated_lufs, to_mono_float32
 from voice_studio.dubbing.project import (
     DubbingProject,
@@ -44,7 +45,7 @@ from voice_studio.quality.take_selector import (
     evaluate_transcript_accuracy,
     select_best_take,
 )
-from voice_studio.services.tts_service import StudioTTSService
+from voice_studio.services.tts_service import StudioTTSService, synthesize_plausible
 from voice_studio.stt.diarizer import diarize_transcription
 from voice_studio.voices.library import BUILTIN_VOICES, resolve_emotion_prosody
 
@@ -66,21 +67,24 @@ class DubbingService:
         *,
         engine: str = "qwen_custom",
         existing: dict[str, str] | None = None,
+        genders: dict[str, str] | None = None,
     ) -> dict[str, str]:
         available = self.tts.voices.list_voices("chatterbox_v3" if engine == "chatterbox_v3" else None)
         if engine != "chatterbox_v3":
             available = [v for v in available if v.supports_qwen_custom or v.has_reference_audio]
         if not available:
             available = list(BUILTIN_VOICES)
-        valid_ids = {v.voice_id for v in available}
-        prev = existing or {}
-        out: dict[str, str] = {}
-        for idx, spk in enumerate(speakers):
-            if spk in prev and prev[spk] in valid_ids:
-                out[spk] = prev[spk]
-            else:
-                out[spk] = available[idx % len(available)].voice_id
-        return out
+        return self.tts.voices.cast_characters(speakers, available, existing, genders)
+
+    @staticmethod
+    def _speaker_genders(segments: list[Any], vocals_wav: Path) -> dict[str, str]:
+        """Определяет пол каждого говорящего по высоте его голоса в исходном видео."""
+        audio, sr = sf.read(str(vocals_wav), dtype="float32", always_2d=False)
+        pieces: dict[str, list[np.ndarray]] = {}
+        for seg in segments:
+            pieces.setdefault(seg.speaker, []).append(audio[int(seg.start * sr) : int(seg.end * sr)])
+        found = {spk: voice_gender(np.concatenate(parts), int(sr)) for spk, parts in pieces.items()}
+        return {spk: gender for spk, gender in found.items() if gender}
 
     def analyze_and_translate_video(
         self,
@@ -227,7 +231,9 @@ class DubbingService:
                 target_lang=target_lang,
             )
 
-        voice_map = self.default_speaker_voices(diarized.speakers, engine=tts_engine)
+        voice_map = self.default_speaker_voices(
+            diarized.speakers, engine=tts_engine, genders=self._speaker_genders(diarized.segments, vocals_wav)
+        )
         dub_segments: list[DubbingSegment] = []
         for idx, seg in enumerate(diarized.segments):
             tr_txt = translations[idx].strip() if idx < len(translations) and translations[idx].strip() else seg.text.strip()
@@ -248,6 +254,11 @@ class DubbingService:
                     status="pending",
                 )
             )
+
+        for dub_seg, emotion in zip(
+            dub_segments, self.tts.detect_emotions([s.translated_text for s in dub_segments], target_lang)
+        ):
+            dub_seg.emotion = emotion
 
         orig_srt = diarized.write_srt(proj_dir / "original_subtitles.srt", include_speaker=True)
         dub_srt = write_srt_file(
@@ -560,20 +571,20 @@ class DubbingService:
                     expr_t = max(0.1, min(0.95, expr_val + (t_num - 2) * 0.04)) if is_max else expr_val
                     seed_t = base_seed + idx * 17 + t_num
 
-                    res = adapter.synthesize(
-                        SynthesisRequest(
-                            text=prepared.engine_text,
-                            language=project.target_lang,
-                            speaker_id=voice.qwen_speaker_id,
-                            reference_wav=ref_wav,
-                            reference_text=ref_txt,
-                            style_instruct=style_inst,
-                            stability=stab,
-                            expressiveness=expr_t,
-                            seed=seed_t,
-                            extra={"cross_lingual_clone": cross_lingual},
-                        )
+                    request = SynthesisRequest(
+                        text=prepared.engine_text,
+                        language=project.target_lang,
+                        speaker_id=voice.qwen_speaker_id,
+                        reference_wav=ref_wav,
+                        reference_text=ref_txt,
+                        style_instruct=style_inst,
+                        stability=stab,
+                        expressiveness=expr_t,
+                        seed=seed_t,
+                        extra={"cross_lingual_clone": cross_lingual},
                     )
+                    # В «Максимум» брак отсеивает Whisper, в «Быстро» — проверка темпа речи
+                    res = adapter.synthesize(request) if is_max else synthesize_plausible(adapter, request)
                     mono_take = to_mono_float32(res.audio)
                     take_sr = int(res.sample_rate)
                     take_path = segs_dir / f"seg_{idx + 1:04d}_take_{t_num}.wav"

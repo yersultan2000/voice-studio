@@ -49,6 +49,7 @@ def _extract_emotion_tag(text: str, default_emotion: str = "calm") -> tuple[str,
     raw_tag = m.group(1).strip().lower()
     mapped = EMOTION_ALIASES.get(raw_tag)
     if mapped:
+        mapped = default_emotion if mapped == "auto" else mapped
         rest = m.group(2).strip()
         return mapped, (rest if rest else text.strip())
     return default_emotion, text.strip()

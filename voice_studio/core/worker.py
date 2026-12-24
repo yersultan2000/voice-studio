@@ -8,6 +8,8 @@ import sys
 import traceback
 from typing import Any
 
+from voice_studio.core.torch_compat import hide_host_kernels
+
 
 def _load_backend(adapter_module: str, backend_class: str, init_kwargs: dict[str, Any]) -> Any:
     mod = importlib.import_module(adapter_module)
@@ -23,6 +25,7 @@ def main() -> int:
     # чтобы stdout оставался чистым каналом для JSON-ответов.
     proto_out = sys.stdout
     sys.stdout = sys.stderr
+    hide_host_kernels()
 
     backend: Any = None
     for raw_line in sys.stdin:

@@ -31,7 +31,7 @@ from voice_studio.quality.take_selector import (
     evaluate_transcript_accuracy,
     select_best_take,
 )
-from voice_studio.services.tts_service import StudioTTSService
+from voice_studio.services.tts_service import StudioTTSService, synthesize_plausible
 from voice_studio.voices.library import BUILTIN_VOICES, resolve_emotion_prosody
 
 MAXIMUM_TAKE_STABILITY_STEPS = (0.72, 0.62, 0.52, 0.66)
@@ -124,16 +124,7 @@ class DialogueService:
         if not available:
             available = list(BUILTIN_VOICES)
 
-        valid_ids = {v.voice_id for v in available}
-        assigned: dict[str, str] = {}
-        existing = existing_map or {}
-        for idx, char_name in enumerate(characters):
-            prev_vid = existing.get(char_name)
-            if prev_vid and prev_vid in valid_ids:
-                assigned[char_name] = prev_vid
-            else:
-                assigned[char_name] = available[idx % len(available)].voice_id
-        return assigned
+        return self.tts.voices.cast_characters(characters, available, existing_map)
 
     def prepare_project(
         self,
@@ -156,6 +147,9 @@ class DialogueService:
         сохраняются (не пересчитываются заново при редактировании соседних строк или после обрыва Colab).
         """
         parsed_lines = parse_dialogue_script(script_text)
+        untagged = [pl for pl in parsed_lines if not pl.emotion_is_tagged]
+        for pl, emotion in zip(untagged, self.tts.detect_emotions([pl.subtitle_text for pl in untagged], language)):
+            pl.emotion = emotion
         chars = extract_characters(parsed_lines)
 
         prev_proj: DialogueProject | None = None
@@ -459,20 +453,20 @@ class DialogueService:
                         else project.stability
                     )
                     take_seed = int(base_seed) + idx * 97 + t_num * 31
-                    res = adapter.synthesize(
-                        SynthesisRequest(
-                            text=ln.prepared_text,
-                            language=lang,
-                            speaker_id=voice.qwen_speaker_id,
-                            reference_wav=ref_wav,
-                            reference_text=ref_txt,
-                            style_instruct=style_inst,
-                            stability=take_stab,
-                            expressiveness=emo_expr,
-                            seed=take_seed,
-                            extra={"cross_lingual_clone": cross_lingual},
-                        )
+                    request = SynthesisRequest(
+                        text=ln.prepared_text,
+                        language=lang,
+                        speaker_id=voice.qwen_speaker_id,
+                        reference_wav=ref_wav,
+                        reference_text=ref_txt,
+                        style_instruct=style_inst,
+                        stability=take_stab,
+                        expressiveness=emo_expr,
+                        seed=take_seed,
+                        extra={"cross_lingual_clone": cross_lingual},
                     )
+                    # В «Максимум» брак отсеивает Whisper, в «Быстро» — проверка темпа речи
+                    res = adapter.synthesize(request) if is_max else synthesize_plausible(adapter, request)
                     mastered_take, t_stats = master_voice_audio(
                         res.audio,
                         res.sample_rate,

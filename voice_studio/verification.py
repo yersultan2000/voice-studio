@@ -50,7 +50,7 @@ from voice_studio.services.dubbing_service import DubbingService
 from voice_studio.services.sound_service import SoundService
 from voice_studio.services.tts_service import StudioTTSService
 from voice_studio.text.pronunciation import ACUTE
-from voice_studio.voices.library import ConsentRequiredError
+from voice_studio.voices.library import AUTO_VOICE_ID, ConsentRequiredError
 
 
 @dataclass
@@ -458,11 +458,16 @@ def _run_gpu_acceptance(cfg: StudioConfig) -> list[CheckItem]:
         return f"{out.stats.duration_sec} сек, {out.stats.lufs} LUFS, дублей: {len(out.takes or [])}"
 
     def tts_chatterbox() -> str:
-        voice = svc.voices.list_voices("chatterbox_v3")[0].voice_id
         out = svc.synthesize_text(
-            "Вторая модель тоже говорит по-русски.", voice_id=voice, engine="chatterbox_v3", language="ru"
+            "Вечером мы вернулись домой и включили свет. Ура, у нас всё получилось! Тише, там кто-то есть за дверью!",
+            voice_id=AUTO_VOICE_ID,
+            engine="chatterbox_v3",
+            language="ru",
         )
-        return f"{out.stats.duration_sec} сек, {out.stats.lufs} LUFS"
+        return (
+            f"голос {out.voice_used.name}, фрагментов {out.total_chunks}, "
+            f"{out.stats.duration_sec} сек, {out.stats.lufs} LUFS"
+        )
 
     def voice_design() -> str:
         found = svc.design_voice_variants("Спокойный низкий мужской голос, рассказчик")
