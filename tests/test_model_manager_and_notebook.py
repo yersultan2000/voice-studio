@@ -178,3 +178,25 @@ def test_first_notebook_cell_drops_previously_loaded_studio_code() -> None:
     exec(snippet, {"sys": fake_sys})
     assert set(fake_sys.modules) == {"voice_studio_x", "os"}
     assert setup.index('"pull"') < start < setup.index("from voice_studio.config")
+
+
+def test_whisper_brings_its_own_cublas_and_changed_env_is_reinstalled(tmp_path, monkeypatch) -> None:
+    """На T4 в Colab стоит CUDA 13, а CTranslate2 требует libcublas.so.12."""
+    from voice_studio.config import StudioConfig
+    from voice_studio.core.env_manager import ENV_SPECS, IsolatedEnvManager
+
+    spec = ENV_SPECS["whisper"]
+    assert any(p.startswith("nvidia-cublas-cu12") for p in spec.no_deps_packages)
+    manager = IsolatedEnvManager(
+        StudioConfig(root_dir=tmp_path / "home", cache_dir=tmp_path / "cache", envs_dir=tmp_path / "envs")
+    )
+    lib_dir = manager.site_packages_dir("whisper") / "nvidia" / "cublas" / "lib"
+    lib_dir.mkdir(parents=True)
+    assert manager.build_subprocess_env("whisper")["LD_LIBRARY_PATH"].startswith(str(lib_dir))
+
+    monkeypatch.setattr(manager, "_probe_error", lambda name: None)
+    assert not manager.is_installed("whisper")
+    manager.marker_path("whisper").write_text("ok\n", encoding="utf-8")
+    assert not manager.is_installed("whisper")
+    manager.marker_path("whisper").write_text(spec.fingerprint + "\n", encoding="utf-8")
+    assert manager.is_installed("whisper")

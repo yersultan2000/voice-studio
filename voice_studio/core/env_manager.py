@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -57,6 +58,11 @@ class IsolatedEnvSpec:
     deps_packages: tuple[str, ...] = field(default_factory=tuple)
     no_deps_packages: tuple[str, ...] = field(default_factory=tuple)
     fallback_no_deps_packages: tuple[str, ...] = field(default_factory=tuple)
+
+    @property
+    def fingerprint(self) -> str:
+        packages = (*self.deps_packages, "--no-deps", *self.no_deps_packages)
+        return hashlib.sha256("\n".join(packages).encode()).hexdigest()[:16]
 
 
 ENV_SPECS: dict[str, IsolatedEnvSpec] = {
@@ -115,7 +121,13 @@ ENV_SPECS: dict[str, IsolatedEnvSpec] = {
             "av>=12.0.0,<19",
             "tqdm>=4.65.0",
         ),
-        no_deps_packages=("faster-whisper==1.2.1",),
+        # CTranslate2 собран под CUDA 12, а в Colab уже CUDA 13: свою cuBLAS кладём рядом.
+        # Отдельным списком, потому что из зависимостей CUDA-пакеты намеренно исключаются.
+        no_deps_packages=(
+            "faster-whisper==1.2.1",
+            "nvidia-cublas-cu12>=12.4.0,<13",
+            "nvidia-cuda-nvrtc-cu12>=12.4.0,<13",
+        ),
     ),
     "speaker_sim": IsolatedEnvSpec(
         name="speaker_sim",
@@ -295,7 +307,8 @@ class IsolatedEnvManager:
         env["TORCHDYNAMO_DISABLE"] = "1"
         env.setdefault("HF_HOME", str(self.config.cache_dir / "huggingface"))
 
-        cuda_libs = _discover_cuda_library_dirs()
+        own_cuda = sorted(self.site_packages_dir(env_name).glob("nvidia/*/lib"))
+        cuda_libs = [str(p) for p in own_cuda] + _discover_cuda_library_dirs()
         if cuda_libs:
             existing_ld = env.get("LD_LIBRARY_PATH", "")
             ld_parts = cuda_libs + ([existing_ld] if existing_ld else [])
@@ -305,7 +318,12 @@ class IsolatedEnvManager:
     def is_installed(self, env_name: str) -> bool:
         if env_name not in ENV_SPECS:
             raise KeyError(f"Неизвестное окружение: {env_name}")
-        return self.marker_path(env_name).exists() and self._probe_error(env_name) is None
+        try:
+            installed = self.marker_path(env_name).read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
+        # Состав окружения изменился после обновления студии: ставим заново даже в живой сессии
+        return installed == ENV_SPECS[env_name].fingerprint and self._probe_error(env_name) is None
 
     def _probe_error(self, env_name: str) -> str | None:
         """Импортирует пакет в отдельном процессе; возвращает конец текста ошибки или None."""
@@ -368,7 +386,7 @@ class IsolatedEnvManager:
                 f"Пакет {spec.probe_module} установлен, но не прошёл проверку импорта "
                 f"в изолированном окружении {env_name}:\n{probe_error}"
             )
-        self.marker_path(env_name).write_text("ok\n", encoding="utf-8")
+        self.marker_path(env_name).write_text(f"{spec.fingerprint}\n", encoding="utf-8")
         return target_dir
 
     def _install_with_dependencies(self, target_dir: Path, packages: list[str]) -> None:
