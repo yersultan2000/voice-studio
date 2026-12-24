@@ -79,6 +79,13 @@ def test_subprocess_worker_lifecycle(tmp_path: Path) -> None:
         assert client.is_running
         res = client.call("echo", text="проверка")
         assert res == {"loaded": True, "greeting": "dubl", "text": "проверка"}
+        with pytest.raises(RuntimeError):
+            client.call("missing_method", text="секретная реплика")
+        log = (cfg.root_dir / "models_log.txt").read_text(encoding="utf-8")
+        assert "FakeWorkerBackend: установка и загрузка | работает" in log
+        assert "FakeWorkerBackend.echo | работает" in log
+        assert "FakeWorkerBackend.missing_method | ошибка" in log and "Python " in log
+        assert "секретная реплика" not in log
     finally:
         client.stop()
     assert not client.is_running

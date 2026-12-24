@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.metadata
 import json
 import math
-import platform
 import shutil
 import tempfile
 import time
@@ -44,6 +42,7 @@ from voice_studio.audio.media import (
 from voice_studio.audio.postprocess import master_voice_audio, measure_integrated_lufs
 from voice_studio.config import StudioConfig, resolve_studio_config
 from voice_studio.core.model_manager import probe_gpu
+from voice_studio.core.usage_log import runtime_versions
 from voice_studio.services.audio_tools_service import AudioToolsService
 from voice_studio.services.comparison_service import ComparisonService, Contender
 from voice_studio.services.dialogue_service import DialogueService
@@ -381,16 +380,6 @@ def _code_fingerprint() -> str:
     return digest.hexdigest()[:16]
 
 
-def _runtime_versions() -> str:
-    versions = [f"Python {platform.python_version()}"]
-    for name in ("torch", "torchaudio", "numpy"):
-        try:
-            versions.append(f"{name} {importlib.metadata.version(name)}")
-        except importlib.metadata.PackageNotFoundError:
-            versions.append(f"{name} нет")
-    return ", ".join(versions)
-
-
 class _AcceptanceLog:
     """
     Пишет итог каждой модели в хранилище сразу: Colab может оборвать связь посреди долгой проверки.
@@ -422,7 +411,7 @@ class _AcceptanceLog:
             print(f"Не удалось сохранить образец: {exc}", flush=True)
 
     def save(self, items: list[CheckItem], current: str = "") -> None:
-        lines = [f"Версия кода: {self.fingerprint}", f"Среда: {_runtime_versions()}"]
+        lines = [f"Версия кода: {self.fingerprint}", f"Среда: {runtime_versions()}"]
         lines += [f"{it.feature} | {it.status} | {it.reason}" for it in items]
         lines.append(f"Сейчас проверяется: {current}" if current else "Проверка завершена.")
         state = {"code": self.fingerprint, "passed": self.passed, "speech_wav": self.speech_wav}

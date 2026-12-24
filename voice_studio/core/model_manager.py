@@ -13,6 +13,7 @@ from typing import Any, Callable, Protocol
 
 from voice_studio.config import MODEL_DOWNLOAD_MIN_FREE_GB, StudioConfig
 from voice_studio.core.env_manager import IsolatedEnvManager
+from voice_studio.core.usage_log import logged_step
 
 
 class ModelAdapterProtocol(Protocol):
@@ -148,6 +149,10 @@ class SubprocessWorkerClient:
     def start(self, progress_cb: Callable[[str], None] | None = None) -> None:
         if self.is_running:
             return
+        with logged_step(self.env_manager.config.root_dir, f"{self.backend_class}: установка и загрузка"):
+            self._start(progress_cb)
+
+    def _start(self, progress_cb: Callable[[str], None] | None) -> None:
         self.env_manager.ensure_installed(self.env_name, progress_cb=progress_cb)
         sub_env = self.env_manager.build_subprocess_env(self.env_name)
         if progress_cb:
@@ -181,7 +186,8 @@ class SubprocessWorkerClient:
     def call(self, method: str, **kwargs: Any) -> Any:
         if not self.is_running:
             raise RuntimeError("Рабочий процесс модели не запущен.")
-        return self._request({"action": "call", "method": method, "kwargs": kwargs})
+        with logged_step(self.env_manager.config.root_dir, f"{self.backend_class}.{method}"):
+            return self._request({"action": "call", "method": method, "kwargs": kwargs})
 
     def stop(self) -> None:
         proc = self._proc
