@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import shutil
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -368,6 +370,47 @@ def _make_speech_like_wav(path: Path, *, duration_sec: float, sr: int = 24000, n
     sf.write(str(path), sig, sr, subtype="PCM_16")
 
 
+def _code_fingerprint() -> str:
+    digest = hashlib.sha256()
+    package_dir = Path(__file__).resolve().parent
+    for source_file in sorted(package_dir.rglob("*.py")):
+        digest.update(source_file.relative_to(package_dir).as_posix().encode())
+        digest.update(source_file.read_bytes())
+    return digest.hexdigest()[:16]
+
+
+class _AcceptanceLog:
+    """
+    Пишет итог каждой модели в хранилище сразу: Colab может оборвать связь посреди долгой проверки.
+    Повторный запуск той же версии кода пропускает уже пройденные разделы.
+    """
+
+    def __init__(self, cfg: StudioConfig) -> None:
+        self.report_path = cfg.root_dir / "acceptance_report.txt"
+        self.state_path = cfg.root_dir / "acceptance_state.json"
+        self.fingerprint = _code_fingerprint()
+        self.passed: dict[str, str] = {}
+        self.speech_wav = ""
+        try:
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if state["code"] == self.fingerprint and Path(state["speech_wav"]).is_file():
+                self.passed = dict(state["passed"])
+                self.speech_wav = str(state["speech_wav"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def save(self, items: list[CheckItem], current: str = "") -> None:
+        lines = [f"Версия кода: {self.fingerprint}"]
+        lines += [f"{it.feature} | {it.status} | {it.reason}" for it in items]
+        lines.append(f"Сейчас проверяется: {current}" if current else "Проверка завершена.")
+        state = {"code": self.fingerprint, "passed": self.passed, "speech_wav": self.speech_wav}
+        try:
+            self.report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            self.state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        except OSError as exc:
+            print(f"Не удалось сохранить отчёт: {exc}", flush=True)
+
+
 def _run_gpu_acceptance(cfg: StudioConfig) -> list[CheckItem]:
     """
     Финальная приёмка на T4: каждый раздел запускается с настоящими весами независимо от остальных,
@@ -377,6 +420,9 @@ def _run_gpu_acceptance(cfg: StudioConfig) -> list[CheckItem]:
     tools = AudioToolsService(svc)
     sounds = SoundService(svc)
     speech: dict[str, Path] = {}
+    log = _AcceptanceLog(cfg)
+    if log.speech_wav:
+        speech["wav"] = Path(log.speech_wav)
 
     def source() -> Path:
         if "wav" not in speech:
@@ -457,11 +503,22 @@ def _run_gpu_acceptance(cfg: StudioConfig) -> list[CheckItem]:
     items: list[CheckItem] = []
     try:
         for feature, run in checks:
+            if feature in log.passed:
+                items.append(CheckItem(feature, "работает", log.passed[feature]))
+                print(f"{feature}: уже проверено", flush=True)
+                continue
             print(f"{feature}...", flush=True)
+            log.save(items, current=feature)
+            started = time.monotonic()
             try:
-                items.append(CheckItem(feature, "работает", run()))
+                item = CheckItem(feature, "работает", f"{run()}, заняло {time.monotonic() - started:.0f} с")
+                log.passed[feature] = item.reason
+                log.speech_wav = str(speech.get("wav", ""))
             except Exception as exc:
-                items.append(CheckItem(feature, "ошибка", str(exc)))
+                item = CheckItem(feature, "ошибка", str(exc))
+            items.append(item)
+            print(f"  {item.status}: {item.reason}", flush=True)
+        log.save(items)
     finally:
         svc.model_manager.unload_active()
     return items

@@ -154,3 +154,33 @@ def test_gpu_acceptance_runs_every_section_and_isolates_failures(svc, monkeypatc
     assert len(items) == 11
     failed = {i.feature: i.reason for i in items if i.status != "работает"}
     assert failed == {"GPU: ACE-Step 1.5 turbo": "CUDA out of memory"}
+
+    report = (svc.config.root_dir / "acceptance_report.txt").read_text(encoding="utf-8")
+    assert "GPU: ACE-Step 1.5 turbo | ошибка | CUDA out of memory" in report
+    assert report.rstrip().endswith("Проверка завершена.")
+
+    # После обрыва связи повторный запуск проверяет только то, что не прошло
+    svc.model_manager.register(v._ControlledSoundVerifyAdapter("ace_step"))
+    ran: list[str] = []
+    original = v._AcceptanceLog.save
+    monkeypatch.setattr(
+        v._AcceptanceLog, "save", lambda self, items, current="": (ran.append(current), original(self, items, current))
+    )
+    again = v._run_gpu_acceptance(svc.config)
+    assert [i.status for i in again] == ["работает"] * 11
+    assert [name for name in ran if name] == ["GPU: ACE-Step 1.5 turbo"]
+
+
+def test_mounted_drive_is_used_without_asking_again(tmp_path: Path, monkeypatch) -> None:
+    """В ноутбуке Диск подключает первая ячейка, а студия должна сохранять именно туда."""
+    from voice_studio import config as c
+
+    for name in ("VOICE_STUDIO_HOME", "VOICE_STUDIO_CACHE", "VOICE_STUDIO_ENVS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("VOICE_STUDIO_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("VOICE_STUDIO_ENVS", str(tmp_path / "envs"))
+    monkeypatch.setattr(c, "DRIVE_MOUNT_POINT", tmp_path / "drive")
+    (tmp_path / "drive" / "MyDrive").mkdir(parents=True)
+    cfg = c.resolve_studio_config(auto_mount_drive=False)
+    assert cfg.drive_mounted
+    assert cfg.root_dir == tmp_path / "drive" / "MyDrive" / "VoiceStudio_Dubl"

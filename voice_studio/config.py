@@ -10,6 +10,7 @@ from pathlib import Path
 
 DEFAULT_MIN_FREE_GB = 1.5
 MODEL_DOWNLOAD_MIN_FREE_GB = 4.0
+DRIVE_MOUNT_POINT = Path("/content/drive")
 
 
 @dataclass
@@ -138,8 +139,9 @@ def detect_colab() -> bool:
         return bool(os.environ.get("COLAB_RELEASE_TAG") or os.environ.get("COLAB_GPU"))
 
 
-def mount_drive_if_colab(mount_point: Path = Path("/content/drive")) -> tuple[bool, Path | None]:
+def mount_drive_if_colab(mount_point: Path | None = None) -> tuple[bool, Path | None]:
     """Подключает Google Drive в Colab, если он ещё не подключён."""
+    mount_point = mount_point or DRIVE_MOUNT_POINT
     my_drive = mount_point / "MyDrive"
     if my_drive.exists():
         return True, my_drive
@@ -162,7 +164,10 @@ def resolve_studio_config(
     custom_root: str | Path | None = None,
     auto_mount_drive: bool = True,
 ) -> StudioConfig:
-    """Создаёт конфигурацию студии с автосохранением в Google Drive при запуске в Colab."""
+    """
+    Создаёт конфигурацию студии с автосохранением в Google Drive при запуске в Colab.
+    `auto_mount_drive=False` только не запрашивает доступ заново: уже подключённый Диск используется всегда.
+    """
     env_root = os.environ.get("VOICE_STUDIO_HOME")
     is_colab = detect_colab()
     drive_mounted = False
@@ -177,6 +182,8 @@ def resolve_studio_config(
         my_drive: Path | None = None
         if auto_mount_drive:
             drive_mounted, my_drive = mount_drive_if_colab()
+        elif (DRIVE_MOUNT_POINT / "MyDrive").exists():
+            drive_mounted, my_drive = True, DRIVE_MOUNT_POINT / "MyDrive"
         if drive_mounted and my_drive is not None:
             root_dir = my_drive / "VoiceStudio_Dubl"
         elif is_colab:
