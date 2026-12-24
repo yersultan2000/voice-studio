@@ -13,6 +13,7 @@ from voice_studio.audio.postprocess import export_audio
 from voice_studio.dialogue.parser import extract_characters, parse_dialogue_script
 from voice_studio.dialogue.project import DialogueProject
 from voice_studio.quality.take_selector import TakeCandidate
+from voice_studio.services.audio_tools_service import AudioToolsService
 from voice_studio.services.dialogue_service import DialogueService
 from voice_studio.services.tts_service import StudioTTSService
 from voice_studio.ui.theme import STUDIO_CSS
@@ -25,6 +26,26 @@ from voice_studio.voices.library import (
 ENGINE_CHOICES: list[tuple[str, str]] = [
     ("Qwen3-TTS (Готовые голоса + Клон)", "qwen_custom"),
     ("Chatterbox Multilingual V3 (Экспрессия + Клон)", "chatterbox_v3"),
+]
+
+VC_ENGINE_CHOICES: list[tuple[str, str]] = [
+    ("Chatterbox VC (S3Gen zero-shot, точная интонация)", "chatterbox_vc"),
+    ("OpenVoice V2 (ToneColorConverter, быстрый перенос)", "openvoice_v2"),
+]
+
+ISOLATOR_ENGINE_CHOICES: list[tuple[str, str]] = [
+    ("Mel-Band-RoFormer (максимальная чистота голоса)", "mel_band_roformer"),
+    ("Demucs v4 htdemucs (быстрое разделение голос/фон)", "demucs_v4"),
+]
+
+SPEAKER_COUNT_CHOICES: list[tuple[str, int]] = [
+    ("Автоопределение спикеров", 0),
+    ("1 спикер (монолог)", 1),
+    ("2 спикера (диалог)", 2),
+    ("3 спикера", 3),
+    ("4 спикера", 4),
+    ("5 спикеров", 5),
+    ("6 спикеров", 6),
 ]
 
 LANGUAGE_CHOICES: list[tuple[str, str]] = [
@@ -175,6 +196,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
 
     svc = service or StudioTTSService()
     dlg = DialogueService(svc)
+    tools = AudioToolsService(svc)
 
     blocks_kwargs: dict[str, Any] = {"title": "ДУБЛЬ — Студия речевого монтажа"}
     if "analytics_enabled" in inspect.signature(gr.Blocks.__init__).parameters:
@@ -188,6 +210,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
         tts_last_wav_state = gr.State("")
         dlg_project_id_state = gr.State("")
         dlg_char_map_state = gr.State({})
+        stt_dialogue_script_state = gr.State("")
 
         gr.HTML(
             '<div class="dubl-header">'
@@ -588,15 +611,71 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                         btn_lib_delete = gr.Button("Удалить выбранный пользовательский голос", variant="stop")
                         lib_status = gr.HTML("")
 
-            # 4. ИЗМЕНИТЬ ГОЛОС (Этап 3)
+            # 4. ИЗМЕНИТЬ ГОЛОС (Этап 3 — полная реализация)
             with gr.Tab("Изменить голос"):
-                gr.HTML(
-                    '<div class="dubl-stage-note">'
-                    "<strong>Этап 3 — Voice Changer, Voice Isolator и распознавание</strong><br>"
-                    "Конверсия записи другим голосом с сохранением интонации (Chatterbox VC / OpenVoice V2), "
-                    "отделение голоса от музыки (Mel-Band-RoFormer / Demucs) и расшифровка faster-whisper в SRT "
-                    "подключаются на этапе 3."
-                    "</div>"
+                vc_source_audio = gr.Audio(
+                    label="Моя запись (микрофон или аудиофайл)",
+                    type="filepath",
+                )
+                vc_source_video = gr.File(
+                    label="Или загрузите видео/медиафайл с вашей речью (MP4 / MOV / M4A / MP3 / WAV)",
+                )
+                vc_engine = gr.Dropdown(
+                    choices=VC_ENGINE_CHOICES,
+                    value="chatterbox_vc",
+                    label="Движок переноса голоса",
+                )
+                vc_target_mode = gr.Radio(
+                    choices=[
+                        ("Голос из библиотеки студии", "library"),
+                        ("Загрузить образец целевого голоса (5–30 сек)", "custom"),
+                    ],
+                    value="library",
+                    label="Источник целевого голоса",
+                )
+                all_lib_voices = _voice_choices(svc, None)
+                vc_target_voice = gr.Dropdown(
+                    choices=all_lib_voices,
+                    value=all_lib_voices[0][1] if all_lib_voices else None,
+                    label="Целевой голос из библиотеки",
+                    visible=True,
+                )
+                with gr.Group(visible=False) as vc_custom_group:
+                    vc_custom_sample = gr.Audio(
+                        label="Образец целевого голоса (5–30 сек)",
+                        type="filepath",
+                    )
+                    vc_consent = gr.Checkbox(
+                        value=False,
+                        label="Это мой голос или есть разрешение",
+                    )
+
+                with gr.Accordion("Очистка входа и параметры переноса", open=False):
+                    vc_pre_isolate = gr.Checkbox(
+                        value=False,
+                        label="Сначала очистить мою запись от фоновой музыки и шума (Mel-Band-RoFormer)",
+                    )
+                    vc_tau = gr.Slider(
+                        minimum=0.10,
+                        maximum=0.80,
+                        value=0.30,
+                        step=0.05,
+                        label="Интенсивность переноса тембра (для OpenVoice V2)",
+                    )
+                    vc_export_mp3 = gr.Checkbox(
+                        value=True,
+                        label="Дополнительно сохранить результат в MP3 (192 кбит/с)",
+                    )
+
+                btn_vc_run = gr.Button("Заменить голос с сохранением интонации", variant="primary")
+                vc_status = gr.HTML("")
+                vc_audio_out = gr.Audio(
+                    label="Готовая запись новым голосом (WAV, -14 LUFS)",
+                    type="filepath",
+                )
+                vc_mp3_file = gr.File(
+                    label="Скачать MP3",
+                    visible=False,
                 )
 
             # 5. ДУБЛЯЖ (Этап 4)
@@ -619,22 +698,109 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     "</div>"
                 )
 
-            # 7. ИНСТРУМЕНТЫ
+            # 7. ИНСТРУМЕНТЫ (Изоляция голоса, Распознавание и SRT, Словарь ударений, Память)
             with gr.Tab("Инструменты"):
-                gr.Markdown("### Словарь произношения и ударений (Google Диск)")
-                dict_editor = gr.Textbox(
-                    lines=10,
-                    value=svc.dictionary.to_editable_text(),
-                    label="Правила в формате «слово = произношение / уд+арение»",
-                )
-                btn_dict_save = gr.Button("Сохранить словарь произношения", variant="primary")
-                btn_dict_reset = gr.Button("Сбросить к базовому словарю студии", variant="secondary")
-                dict_status = gr.HTML("")
+                with gr.Tabs():
+                    with gr.Tab("Изоляция голоса"):
+                        iso_audio_in = gr.Audio(
+                            label="Аудиозапись с шумом или музыкой",
+                            type="filepath",
+                        )
+                        iso_video_in = gr.File(
+                            label="Или видео/медиафайл (MP4 / MOV / MKV / M4A / MP3 / WAV)",
+                        )
+                        iso_engine = gr.Dropdown(
+                            choices=ISOLATOR_ENGINE_CHOICES,
+                            value="mel_band_roformer",
+                            label="Модель разделения дорожек",
+                        )
+                        iso_norm_lufs = gr.Checkbox(
+                            value=True,
+                            label="Выровнять выделенный голос до -14 LUFS без перегруза",
+                        )
+                        iso_export_mp3 = gr.Checkbox(
+                            value=True,
+                            label="Сохранить также MP3 для обеих дорожек",
+                        )
+                        btn_iso_run = gr.Button("Отделить голос от шума и музыки", variant="primary")
+                        iso_status = gr.HTML("")
+                        iso_vocals_out = gr.Audio(
+                            label="Чистый голос (WAV)",
+                            type="filepath",
+                        )
+                        iso_bg_out = gr.Audio(
+                            label="Фоновая дорожка — музыка и шум (WAV)",
+                            type="filepath",
+                        )
+                        iso_vocals_mp3 = gr.File(
+                            label="Скачать чистый голос (MP3)",
+                            visible=False,
+                        )
+                        iso_bg_mp3 = gr.File(
+                            label="Скачать фоновую дорожку (MP3)",
+                            visible=False,
+                        )
 
-                gr.Markdown("### Управление видеопамятью (VRAM) и диском")
-                btn_unload_vram = gr.Button("Выгрузить активную модель из памяти GPU", variant="secondary")
-                btn_refresh_sys = gr.Button("Обновить состояние памяти и Google Диска", variant="secondary")
-                sys_status = gr.HTML("")
+                    with gr.Tab("Распознавание и SRT"):
+                        stt_audio_in = gr.Audio(
+                            label="Аудиозапись для расшифровки",
+                            type="filepath",
+                        )
+                        stt_video_in = gr.File(
+                            label="Или видео/медиафайл (MP4 / MOV / MKV / M4A / MP3 / WAV)",
+                        )
+                        stt_lang = gr.Dropdown(
+                            choices=LANGUAGE_CHOICES,
+                            value="auto",
+                            label="Язык речи",
+                        )
+                        stt_speakers = gr.Dropdown(
+                            choices=SPEAKER_COUNT_CHOICES,
+                            value=0,
+                            label="Разделение по говорящим",
+                        )
+                        stt_pre_isolate = gr.Checkbox(
+                            value=False,
+                            label="Предварительно убрать громкую музыку (Mel-Band-RoFormer)",
+                        )
+                        stt_include_spk_srt = gr.Checkbox(
+                            value=True,
+                            label="Указывать спикера в субтитрах SRT",
+                        )
+                        btn_stt_run = gr.Button("Распознать речь, спикеров и собрать SRT", variant="primary")
+                        stt_status = gr.HTML("")
+                        stt_speaker_text = gr.Textbox(
+                            lines=8,
+                            label="Расшифровка по репликам и говорящим",
+                        )
+                        with gr.Accordion("Пословные таймкоды (каждое слово и спикер)", open=False):
+                            stt_words_text = gr.Textbox(
+                                lines=8,
+                                label="Таймкоды по словам (faster-whisper + ECAPA-TDNN)",
+                                interactive=False,
+                            )
+                        stt_srt_file = gr.File(label="Скачать субтитры SRT", visible=False)
+                        stt_json_file = gr.File(label="Скачать пословные таймкоды JSON", visible=False)
+                        stt_txt_file = gr.File(label="Скачать расшифровку TXT", visible=False)
+                        btn_stt_to_dlg = gr.Button(
+                            "Перенести расшифровку в сценарий вкладки «Диалог»",
+                            variant="secondary",
+                        )
+
+                    with gr.Tab("Словарь ударений"):
+                        dict_editor = gr.Textbox(
+                            lines=10,
+                            value=svc.dictionary.to_editable_text(),
+                            label="Правила в формате «слово = произношение / уд+арение»",
+                        )
+                        btn_dict_save = gr.Button("Сохранить словарь произношения", variant="primary")
+                        btn_dict_reset = gr.Button("Сбросить к базовому словарю студии", variant="secondary")
+                        dict_status = gr.HTML("")
+
+                    with gr.Tab("Память и Диск"):
+                        btn_unload_vram = gr.Button("Выгрузить активную модель из памяти GPU", variant="secondary")
+                        btn_refresh_sys = gr.Button("Обновить состояние памяти и Google Диска", variant="secondary")
+                        sys_status = gr.HTML("")
 
             # 8. ИСТОРИЯ
             with gr.Tab("История"):
@@ -1388,7 +1554,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             denoise_val: bool,
             consent_val: bool,
             curr_engine: str,
-        ) -> tuple[str, str | None, Any, Any, Any, Any, str]:
+        ) -> tuple[str, str | None, Any, Any, Any, Any, Any, str]:
             try:
                 if not audio_path:
                     raise ValueError("Загрузите или запишите образец голоса длительностью 5–30 секунд.")
@@ -1407,14 +1573,16 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     f"снижение шума: {report.noise_reduction_db:.1f} дБ."
                 )
                 eng_choices = _voice_choices(svc, curr_engine)
+                all_c = _voice_choices(svc, None)
                 custom_c = _custom_voice_choices(svc)
                 return (
                     _status_html(msg),
                     str(report.cleaned_path),
                     gr.update(choices=eng_choices, value=profile.voice_id),
-                    gr.update(choices=_voice_choices(svc, None), value=profile.voice_id),
+                    gr.update(choices=all_c, value=profile.voice_id),
                     gr.update(choices=custom_c, value=profile.voice_id),
                     gr.update(choices=eng_choices),
+                    gr.update(choices=all_c, value=profile.voice_id),
                     _format_telemetry_html(svc),
                 )
             except ConsentRequiredError as exc:
@@ -1425,12 +1593,14 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     gr.update(),
                     gr.update(),
                     gr.update(),
+                    gr.update(),
                     _format_telemetry_html(svc),
                 )
             except Exception as exc:
                 return (
                     _status_html(f"Не удалось клонировать голос: {exc}", is_error=True),
                     None,
+                    gr.update(),
                     gr.update(),
                     gr.update(),
                     gr.update(),
@@ -1456,6 +1626,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 lib_dropdown,
                 emo_voice_dropdown,
                 dlg_char_voice,
+                vc_target_voice,
                 telemetry_box,
             ],
         )
@@ -1510,7 +1681,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
             save_name_val: str,
             lang_val: str,
             curr_engine: str,
-        ) -> tuple[str, Any, Any, Any, Any, Any]:
+        ) -> tuple[str, Any, Any, Any, Any, Any, Any]:
             try:
                 if not cands:
                     raise ValueError("Сначала сгенерируйте 3 варианта голоса.")
@@ -1522,20 +1693,23 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     language=lang_val,
                 )
                 eng_c = _voice_choices(svc, curr_engine)
+                all_c = _voice_choices(svc, None)
                 custom_c = _custom_voice_choices(svc)
                 return (
                     _status_html(
                         f"Вариант {chosen.variant_index} сохранён в библиотеку как «{profile.name}»."
                     ),
                     gr.update(choices=eng_c, value=profile.voice_id),
-                    gr.update(choices=_voice_choices(svc, None), value=profile.voice_id),
+                    gr.update(choices=all_c, value=profile.voice_id),
                     gr.update(choices=custom_c, value=profile.voice_id),
                     gr.update(choices=eng_c),
+                    gr.update(choices=all_c, value=profile.voice_id),
                     gr.update(choices=_format_history_options(svc)),
                 )
             except Exception as exc:
                 return (
                     _status_html(f"Ошибка сохранения: {exc}", is_error=True),
+                    gr.update(),
                     gr.update(),
                     gr.update(),
                     gr.update(),
@@ -1552,6 +1726,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 lib_dropdown,
                 emo_voice_dropdown,
                 dlg_char_voice,
+                vc_target_voice,
                 hist_dropdown,
             ],
         )
@@ -1574,7 +1749,7 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
 
         lib_dropdown.change(_on_lib_inspect, inputs=[lib_dropdown], outputs=[lib_info, lib_ref_player])
 
-        def _on_lib_refresh(curr_engine: str) -> tuple[Any, Any, Any, Any, str]:
+        def _on_lib_refresh(curr_engine: str) -> tuple[Any, Any, Any, Any, Any, str]:
             all_c = _voice_choices(svc, None)
             eng_c = _voice_choices(svc, curr_engine)
             custom_c = _custom_voice_choices(svc)
@@ -1583,16 +1758,17 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                 gr.update(choices=eng_c, value=eng_c[0][1] if eng_c else None),
                 gr.update(choices=custom_c, value=custom_c[0][1] if custom_c else None),
                 gr.update(choices=eng_c),
+                gr.update(choices=all_c, value=all_c[0][1] if all_c else None),
                 _status_html(f"Список обновлён: всего голосов {len(all_c)}."),
             )
 
         btn_lib_refresh.click(
             _on_lib_refresh,
             inputs=[tts_engine],
-            outputs=[lib_dropdown, tts_voice, emo_voice_dropdown, dlg_char_voice, lib_status],
+            outputs=[lib_dropdown, tts_voice, emo_voice_dropdown, dlg_char_voice, vc_target_voice, lib_status],
         )
 
-        def _on_lib_delete(voice_val: str | None, curr_engine: str) -> tuple[Any, Any, Any, Any, str]:
+        def _on_lib_delete(voice_val: str | None, curr_engine: str) -> tuple[Any, Any, Any, Any, Any, str]:
             try:
                 if not voice_val:
                     raise ValueError("Выберите голос для удаления.")
@@ -1605,18 +1781,271 @@ def build_gradio_app(service: StudioTTSService | None = None) -> Any:
                     gr.update(choices=eng_c, value=eng_c[0][1] if eng_c else None),
                     gr.update(choices=custom_c, value=custom_c[0][1] if custom_c else None),
                     gr.update(choices=eng_c),
+                    gr.update(choices=all_c, value=all_c[0][1] if all_c else None),
                     _status_html("Пользовательский голос удалён с диска."),
                 )
             except Exception as exc:
-                return gr.update(), gr.update(), gr.update(), gr.update(), _status_html(str(exc), is_error=True)
+                return (
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    _status_html(str(exc), is_error=True),
+                )
 
         btn_lib_delete.click(
             _on_lib_delete,
             inputs=[lib_dropdown, tts_engine],
-            outputs=[lib_dropdown, tts_voice, emo_voice_dropdown, dlg_char_voice, lib_status],
+            outputs=[lib_dropdown, tts_voice, emo_voice_dropdown, dlg_char_voice, vc_target_voice, lib_status],
         )
 
-        # --- Обработчики ИНСТРУМЕНТОВ и ИСТОРИИ ---
+        # --- Обработчики ЭТАПА 3 (VOICE CHANGER, VOICE ISOLATOR, SPEECH-TO-TEXT + SRT) ---
+
+        def _resolve_uploaded_media(audio_p: str | None, video_f: Any) -> str:
+            if video_f:
+                v_str = str(video_f.name if hasattr(video_f, "name") else video_f)
+                if v_str and Path(v_str).exists():
+                    return v_str
+            if audio_p and Path(audio_p).exists():
+                return audio_p
+            raise ValueError("Загрузите аудио- или видеофайл (либо запишите голос с микрофона).")
+
+        def _on_vc_mode_change(mode_val: str) -> tuple[Any, Any]:
+            is_custom = mode_val == "custom"
+            return (
+                gr.update(visible=not is_custom),
+                gr.update(visible=is_custom),
+            )
+
+        vc_target_mode.change(
+            _on_vc_mode_change,
+            inputs=[vc_target_mode],
+            outputs=[vc_target_voice, vc_custom_group],
+        )
+
+        def _on_vc_run(
+            src_audio: str | None,
+            src_video: Any,
+            eng_val: str,
+            mode_val: str,
+            lib_voice_id: str | None,
+            custom_sample: str | None,
+            consent_val: bool,
+            pre_iso_val: bool,
+            tau_val: float,
+            mp3_val: bool,
+            progress: Any = gr.Progress(),
+        ) -> tuple[str | None, Any, str, str, Any]:
+            try:
+                src_media = _resolve_uploaded_media(src_audio, src_video)
+                use_custom = mode_val == "custom"
+                if use_custom and not custom_sample:
+                    raise ValueError("Загрузите образец целевого голоса (5–30 секунд).")
+                out = tools.change_voice(
+                    src_media,
+                    target_voice_id=None if use_custom else lib_voice_id,
+                    custom_target_sample_path=custom_sample if use_custom else None,
+                    consent_confirmed=bool(consent_val),
+                    engine=eng_val,
+                    tau=float(tau_val),
+                    pre_isolate_input=bool(pre_iso_val),
+                    export_mp3=bool(mp3_val),
+                    progress_cb=lambda frac, desc: progress(frac, desc=desc),
+                )
+                mp3_upd = (
+                    gr.update(value=str(out.mp3_path), visible=True)
+                    if out.mp3_path and out.mp3_path.exists()
+                    else gr.update(value=None, visible=False)
+                )
+                msg = (
+                    f"Готово: голос заменён на «{out.target_voice_name}» | "
+                    f"{out.stats.duration_sec:.1f} сек | {out.stats.lufs:.1f} LUFS | "
+                    f"Пик {out.stats.peak_dbfs:.1f} dBFS | Фрагментов: {out.chunks_converted}"
+                )
+                return (
+                    str(out.wav_path),
+                    mp3_upd,
+                    _status_html(msg),
+                    _format_telemetry_html(svc),
+                    gr.update(choices=_format_history_options(svc)),
+                )
+            except Exception as exc:
+                return (
+                    None,
+                    gr.update(value=None, visible=False),
+                    _status_html(f"Ошибка замены голоса: {exc}", is_error=True),
+                    _format_telemetry_html(svc),
+                    gr.update(),
+                )
+
+        btn_vc_run.click(
+            _on_vc_run,
+            inputs=[
+                vc_source_audio,
+                vc_source_video,
+                vc_engine,
+                vc_target_mode,
+                vc_target_voice,
+                vc_custom_sample,
+                vc_consent,
+                vc_pre_isolate,
+                vc_tau,
+                vc_export_mp3,
+            ],
+            outputs=[
+                vc_audio_out,
+                vc_mp3_file,
+                vc_status,
+                telemetry_box,
+                hist_dropdown,
+            ],
+        )
+
+        def _on_iso_run(
+            src_audio: str | None,
+            src_video: Any,
+            eng_val: str,
+            norm_val: bool,
+            mp3_val: bool,
+            progress: Any = gr.Progress(),
+        ) -> tuple[str | None, str | None, Any, Any, str, str, Any]:
+            try:
+                src_media = _resolve_uploaded_media(src_audio, src_video)
+                out = tools.isolate_voice(
+                    src_media,
+                    engine=eng_val,
+                    normalize_vocals=bool(norm_val),
+                    export_mp3=bool(mp3_val),
+                    progress_cb=lambda frac, desc: progress(frac, desc=desc),
+                )
+                voc_mp3_upd = (
+                    gr.update(value=str(out.vocals_mp3_path), visible=True)
+                    if out.vocals_mp3_path and out.vocals_mp3_path.exists()
+                    else gr.update(value=None, visible=False)
+                )
+                bg_mp3_upd = (
+                    gr.update(value=str(out.background_mp3_path), visible=True)
+                    if out.background_mp3_path and out.background_mp3_path.exists()
+                    else gr.update(value=None, visible=False)
+                )
+                lufs_note = f" | Голос {out.vocals_lufs:.1f} LUFS" if out.vocals_lufs is not None else ""
+                msg = f"Голос и фоновая дорожка разделены ({out.duration_sec:.1f} сек{lufs_note})."
+                return (
+                    str(out.vocals_wav_path),
+                    str(out.background_wav_path),
+                    voc_mp3_upd,
+                    bg_mp3_upd,
+                    _status_html(msg),
+                    _format_telemetry_html(svc),
+                    gr.update(choices=_format_history_options(svc)),
+                )
+            except Exception as exc:
+                return (
+                    None,
+                    None,
+                    gr.update(value=None, visible=False),
+                    gr.update(value=None, visible=False),
+                    _status_html(f"Ошибка изоляции голоса: {exc}", is_error=True),
+                    _format_telemetry_html(svc),
+                    gr.update(),
+                )
+
+        btn_iso_run.click(
+            _on_iso_run,
+            inputs=[iso_audio_in, iso_video_in, iso_engine, iso_norm_lufs, iso_export_mp3],
+            outputs=[
+                iso_vocals_out,
+                iso_bg_out,
+                iso_vocals_mp3,
+                iso_bg_mp3,
+                iso_status,
+                telemetry_box,
+                hist_dropdown,
+            ],
+        )
+
+        def _on_stt_run(
+            src_audio: str | None,
+            src_video: Any,
+            lang_val: str,
+            spk_count_val: int,
+            pre_iso_val: bool,
+            incl_spk_val: bool,
+            progress: Any = gr.Progress(),
+        ) -> tuple[str, str, Any, Any, Any, str, str, str, Any]:
+            try:
+                src_media = _resolve_uploaded_media(src_audio, src_video)
+                n_spk = int(spk_count_val) if int(spk_count_val) >= 1 else None
+                out = tools.transcribe_and_diarize(
+                    src_media,
+                    language=lang_val,
+                    num_speakers=n_spk,
+                    pre_isolate=bool(pre_iso_val),
+                    include_speaker_in_srt=bool(incl_spk_val),
+                    progress_cb=lambda frac, desc: progress(frac, desc=desc),
+                )
+                tr = out.transcript
+                msg = (
+                    f"Распознано: язык {tr.language.upper()} | Длительность {tr.duration_sec:.1f} сек | "
+                    f"Спикеров: {len(tr.speakers)} | Слов с таймкодами: {len(tr.words)} | "
+                    f"Фраз SRT: {len(tr.segments)}"
+                )
+                return (
+                    tr.to_speaker_text(),
+                    tr.to_word_timestamps_text(),
+                    gr.update(value=str(out.srt_path), visible=True),
+                    gr.update(value=str(out.json_path), visible=True),
+                    gr.update(value=str(out.txt_path), visible=True),
+                    tr.to_dialogue_script(),
+                    _status_html(msg),
+                    _format_telemetry_html(svc),
+                    gr.update(choices=_format_history_options(svc)),
+                )
+            except Exception as exc:
+                return (
+                    "",
+                    "",
+                    gr.update(value=None, visible=False),
+                    gr.update(value=None, visible=False),
+                    gr.update(value=None, visible=False),
+                    "",
+                    _status_html(f"Ошибка распознавания: {exc}", is_error=True),
+                    _format_telemetry_html(svc),
+                    gr.update(),
+                )
+
+        btn_stt_run.click(
+            _on_stt_run,
+            inputs=[stt_audio_in, stt_video_in, stt_lang, stt_speakers, stt_pre_isolate, stt_include_spk_srt],
+            outputs=[
+                stt_speaker_text,
+                stt_words_text,
+                stt_srt_file,
+                stt_json_file,
+                stt_txt_file,
+                stt_dialogue_script_state,
+                stt_status,
+                telemetry_box,
+                hist_dropdown,
+            ],
+        )
+
+        def _on_stt_to_dialogue(script_from_state: str) -> tuple[Any, str]:
+            if not script_from_state or not script_from_state.strip():
+                return gr.update(), _status_html("Сначала выполните распознавание файла.", is_error=True)
+            return (
+                gr.update(value=script_from_state),
+                _status_html("Расшифровка перенесена в поле сценария вкладки «Диалог»."),
+            )
+
+        btn_stt_to_dlg.click(
+            _on_stt_to_dialogue,
+            inputs=[stt_dialogue_script_state],
+            outputs=[dlg_script, stt_status],
+        )
+
+        # --- Обработчики ИНСТРУМЕНТОВ (Словарь, VRAM) и ИСТОРИИ ---
 
         def _on_dict_save(raw_rules: str) -> str:
             try:

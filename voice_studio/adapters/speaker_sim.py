@@ -161,12 +161,18 @@ class SpeakerSimilarityWorkerBackend:
         scores = [round(cosine_similarity(ref_emb, ce), 4) for ce in cand_embs]
         return {"scores": scores}
 
+    def embed_files(self, *, wav_paths: list[str]) -> dict[str, Any]:
+        if not wav_paths:
+            return {"embeddings": []}
+        vectors = [self._embed_wav(p).tolist() for p in wav_paths]
+        return {"embeddings": vectors}
+
 
 class SpeakerSimilarityAdapter:
-    """Адаптер сравнения тембра дублей с эталонным образцом голоса."""
+    """Адаптер сравнения тембра дублей и извлечения голосовых эмбеддингов дикторов (ECAPA-TDNN)."""
 
     adapter_id = "speaker_sim"
-    display_name = "SpeechBrain ECAPA-TDNN (сходство голоса)"
+    display_name = "SpeechBrain ECAPA-TDNN (сходство голоса и дикторы)"
     env_name = "speaker_sim"
     estimated_vram_gb = 0.6
 
@@ -250,3 +256,21 @@ class SpeakerSimilarityAdapter:
             assert self._worker is not None
             res = self._worker.call("score_candidates", **payload)
         return [float(s) for s in res.get("scores", [])]
+
+    def embed_segments(self, wav_paths: list[str | Path]) -> np.ndarray:
+        """Возвращает L2-нормированную матрицу эмбеддингов (N, D) для списка аудиофрагментов."""
+        if not wav_paths:
+            return np.zeros((0, 0), dtype=np.float32)
+        if not self.is_loaded:
+            self.load()
+        payload = {"wav_paths": [str(Path(p).resolve()) for p in wav_paths]}
+        if self._inproc_backend is not None:
+            res = self._inproc_backend.embed_files(**payload)
+        else:
+            assert self._worker is not None
+            res = self._worker.call("embed_files", **payload)
+        embs = np.asarray(res.get("embeddings", []), dtype=np.float32)
+        if embs.ndim == 1 and embs.size > 0:
+            embs = embs[None, :]
+        norms = np.linalg.norm(embs, axis=1, keepdims=True) + 1e-9
+        return (embs / norms).astype(np.float32)

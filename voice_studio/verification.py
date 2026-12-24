@@ -1,7 +1,8 @@
-"""Реальная самопроверка функций студии «Дубль» (Этапы 1–2) для ячейки «Проверка» в ноутбуке и CI."""
+"""Реальная самопроверка функций студии «Дубль» (Этапы 1–3) для ячейки «Проверка» в ноутбуке и CI."""
 
 from __future__ import annotations
 
+import json
 import math
 import tempfile
 import zipfile
@@ -12,10 +13,22 @@ import numpy as np
 import soundfile as sf
 
 from voice_studio.adapters.base import BaseTTSAdapter, SynthesisRequest, SynthesisResult
-from voice_studio.adapters.whisper_asr import TranscriptionResult
+from voice_studio.adapters.voice_changer import BaseVCAdapter, VoiceChangeRequest, VoiceChangeResult
+from voice_studio.adapters.voice_isolator import (
+    BaseVoiceIsolatorAdapter,
+    IsolationRequest,
+    IsolationResult,
+)
+from voice_studio.adapters.whisper_asr import (
+    TranscriptionResult,
+    TranscriptSegment,
+    TranscriptWord,
+)
+from voice_studio.audio.media import split_audio_at_silences, stitch_chunks_with_crossfade
 from voice_studio.audio.postprocess import master_voice_audio, measure_integrated_lufs
 from voice_studio.config import StudioConfig, resolve_studio_config
 from voice_studio.core.model_manager import probe_gpu
+from voice_studio.services.audio_tools_service import AudioToolsService
 from voice_studio.services.dialogue_service import DialogueService
 from voice_studio.services.tts_service import StudioTTSService
 from voice_studio.text.pronunciation import ACUTE
@@ -128,6 +141,129 @@ class _ControlledSimilarityAdapter:
         if not self._loaded:
             raise RuntimeError("SpeakerSimilarity вызван без load().")
         return self.scores[: len(candidate_wavs)]
+
+
+class _ControlledVCVerifyAdapter(BaseVCAdapter):
+    env_name = None
+    estimated_vram_gb = 0.1
+
+    def __init__(self, adapter_id: str = "chatterbox_vc") -> None:
+        self.adapter_id = adapter_id
+        self.display_name = f"Test {adapter_id}"
+        self._loaded = False
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._loaded
+
+    def load(self, progress_cb=None) -> None:
+        self._loaded = True
+
+    def unload(self) -> None:
+        self._loaded = False
+
+    def convert(self, request: VoiceChangeRequest) -> VoiceChangeResult:
+        if not self._loaded:
+            raise RuntimeError("VoiceChanger вызван без load().")
+        raw, sr = sf.read(request.source_wav_path, dtype="float32", always_2d=False)
+        chunks = split_audio_at_silences(raw, int(sr), max_chunk_sec=22.0, min_chunk_sec=6.0)
+        stitched = stitch_chunks_with_crossfade([seg * 0.9 for _, seg in chunks], int(sr))
+        dst = Path(request.output_wav_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(dst), stitched, int(sr), subtype="PCM_16")
+        return VoiceChangeResult(
+            wav_path=dst,
+            sample_rate=int(sr),
+            duration_sec=round(stitched.size / float(sr), 3),
+            chunks_converted=len(chunks),
+            engine_id=self.adapter_id,
+        )
+
+
+class _ControlledIsolatorVerifyAdapter(BaseVoiceIsolatorAdapter):
+    env_name = None
+    estimated_vram_gb = 0.1
+
+    def __init__(self, adapter_id: str = "mel_band_roformer") -> None:
+        self.adapter_id = adapter_id
+        self.display_name = f"Test {adapter_id}"
+        self._loaded = False
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._loaded
+
+    def load(self, progress_cb=None) -> None:
+        self._loaded = True
+
+    def unload(self) -> None:
+        self._loaded = False
+
+    def isolate(self, request: IsolationRequest) -> IsolationResult:
+        if not self._loaded:
+            raise RuntimeError("VoiceIsolator вызван без load().")
+        raw, sr = sf.read(request.source_wav_path, dtype="float32", always_2d=True)
+        sf.write(request.vocals_output_path, raw * 0.8, int(sr), subtype="PCM_16")
+        sf.write(request.background_output_path, raw * 0.2, int(sr), subtype="PCM_16")
+        return IsolationResult(
+            vocals_wav_path=Path(request.vocals_output_path),
+            background_wav_path=Path(request.background_output_path),
+            sample_rate=int(sr),
+            duration_sec=round(raw.shape[0] / float(sr), 3),
+            engine_id=self.adapter_id,
+        )
+
+
+class _DialogWhisperVerifyAdapter:
+    adapter_id = "faster_whisper"
+    display_name = "Test Word-Timestamp Whisper"
+    env_name = None
+    estimated_vram_gb = 0.1
+
+    def __init__(self) -> None:
+        self._loaded = False
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._loaded
+
+    def load(self, progress_cb=None) -> None:
+        self._loaded = True
+
+    def unload(self) -> None:
+        self._loaded = False
+
+    def transcribe(self, audio_path: str | Path, **kwargs) -> TranscriptionResult:
+        del audio_path, kwargs
+        if not self._loaded:
+            raise RuntimeError("Whisper вызван без load().")
+        return TranscriptionResult(
+            text="Проверяем первый микрофон. Отвечает второй голос.",
+            language="ru",
+            duration_sec=5.0,
+            segments=[
+                TranscriptSegment(
+                    start=0.10,
+                    end=2.10,
+                    text="Проверяем первый микрофон.",
+                    words=[
+                        TranscriptWord("Проверяем", 0.10, 0.75, 0.99),
+                        TranscriptWord("первый", 0.80, 1.35, 0.98),
+                        TranscriptWord("микрофон.", 1.40, 2.10, 0.99),
+                    ],
+                ),
+                TranscriptSegment(
+                    start=2.70,
+                    end=4.80,
+                    text="Отвечает второй голос.",
+                    words=[
+                        TranscriptWord("Отвечает", 2.70, 3.35, 0.98),
+                        TranscriptWord("второй", 3.40, 4.05, 0.99),
+                        TranscriptWord("голос.", 4.10, 4.80, 0.99),
+                    ],
+                ),
+            ],
+        )
 
 
 def _make_speech_like_wav(path: Path, *, duration_sec: float, sr: int = 24000, noise_amp: float = 0.04) -> None:
@@ -446,7 +582,121 @@ def run_studio_verification(
         except Exception as exc:
             results.append(CheckItem("Диалоги, режим «Максимум» (4 дубля) и экспорт SRT/ZIP", "ошибка", str(exc)))
 
-        # 8. Сборка мобильного интерфейса Gradio
+        # 8. Этап 3: Voice Changer (нарезка >30с по паузам, согласие, -14 LUFS) и Voice Isolator (голос + фон)
+        try:
+            vc_cb = _ControlledVCVerifyAdapter("chatterbox_vc")
+            vc_ov = _ControlledVCVerifyAdapter("openvoice_v2")
+            iso_rof = _ControlledIsolatorVerifyAdapter("mel_band_roformer")
+            iso_dem = _ControlledIsolatorVerifyAdapter("demucs_v4")
+            svc.model_manager.register(vc_cb)
+            svc.model_manager.register(vc_ov)
+            svc.model_manager.register(iso_rof)
+            svc.model_manager.register(iso_dem)
+
+            tools = AudioToolsService(svc)
+            long_rec = tmp_root / "user_recording_46s.wav"
+            _make_speech_like_wav(long_rec, duration_sec=46.0, noise_amp=0.03)
+            target_sample = tmp_root / "custom_target_6s.wav"
+            _make_speech_like_wav(target_sample, duration_sec=6.0, noise_amp=0.01)
+
+            blocked_vc = False
+            try:
+                tools.change_voice(
+                    long_rec,
+                    custom_target_sample_path=target_sample,
+                    consent_confirmed=False,
+                    engine="chatterbox_vc",
+                )
+            except ConsentRequiredError:
+                blocked_vc = True
+            if not blocked_vc:
+                raise AssertionError("Voice Changer пропустил загруженный образец без галочки согласия!")
+
+            vc_out = tools.change_voice(
+                long_rec,
+                target_voice_id=cloned_voice_id or "builtin_ryan",
+                engine="chatterbox_vc",
+                pre_isolate_input=True,
+                export_mp3=False,
+            )
+            if vc_out.chunks_converted < 2 or not vc_out.wav_path.exists():
+                raise AssertionError("Длинная запись 46 с не была разрезана по паузам для ChatterboxVC.")
+            if iso_rof.is_loaded or not vc_cb.is_loaded:
+                raise AssertionError("Нарушено правило 1 модели в VRAM между изолятором и Voice Changer.")
+
+            iso_out = tools.isolate_voice(
+                long_rec,
+                engine="mel_band_roformer",
+                normalize_vocals=True,
+                export_mp3=False,
+            )
+            if not iso_out.vocals_wav_path.exists() or not iso_out.background_wav_path.exists():
+                raise AssertionError("Voice Isolator не сохранил обе дорожки (чистый голос и фон).")
+            if vc_cb.is_loaded or not iso_rof.is_loaded:
+                raise AssertionError("Voice Changer не был выгружен из VRAM при запуске Voice Isolator.")
+
+            results.append(
+                CheckItem(
+                    feature="Voice Changer и Voice Isolator (Этап 3)",
+                    status="работает",
+                    reason=(
+                        f"Запись 46 с сконвертирована в {vc_out.chunks_converted} куска ({vc_out.stats.lufs:.1f} LUFS), "
+                        "согласие проверено, голос и фон разделены"
+                    ),
+                )
+            )
+        except Exception as exc:
+            results.append(CheckItem("Voice Changer и Voice Isolator (Этап 3)", "ошибка", str(exc)))
+
+        # 9. Этап 3: Speech-to-Text (таймкоды по словам, разделение по говорящим, экспорт SRT/JSON)
+        try:
+            # Перерегистрируем Whisper с пословными таймкодами для проверки диаризации
+            svc.model_manager.unload_active()
+            svc.model_manager._adapters["faster_whisper"] = _DialogWhisperVerifyAdapter()  # noqa: SLF001
+            svc.model_manager._adapters.pop("speaker_sim", None)  # noqa: SLF001
+            tools_stt = AudioToolsService(svc)
+
+            sr_stt = 16000
+            t1 = np.linspace(0.0, 2.4, int(sr_stt * 2.4), endpoint=False, dtype=np.float32)
+            t2 = np.linspace(0.0, 2.6, int(sr_stt * 2.6), endpoint=False, dtype=np.float32)
+            spk1_wave = (0.28 * np.sin(2.0 * math.pi * 115.0 * t1) + 0.20 * np.sin(2.0 * math.pi * 460.0 * t1)).astype(np.float32)
+            spk2_wave = (0.28 * np.sin(2.0 * math.pi * 275.0 * t2) + 0.20 * np.sin(2.0 * math.pi * 2400.0 * t2)).astype(np.float32)
+            two_spk_wav = tmp_root / "dialog_2spk.wav"
+            sf.write(str(two_spk_wav), np.concatenate([spk1_wave, spk2_wave]), sr_stt, subtype="PCM_16")
+
+            stt_out = tools_stt.transcribe_and_diarize(
+                two_spk_wav,
+                language="ru",
+                num_speakers=None,
+                include_speaker_in_srt=True,
+            )
+            if len(stt_out.transcript.speakers) != 2:
+                raise AssertionError(
+                    f"Ожидалось автоопределение 2 спикеров, получено: {stt_out.transcript.speakers}"
+                )
+            if len(stt_out.transcript.words) != 6:
+                raise AssertionError(f"Потеряны пословные таймкоды: {len(stt_out.transcript.words)}")
+            srt_content = stt_out.srt_path.read_text(encoding="utf-8")
+            if "Спикер 1:" not in srt_content or "Спикер 2:" not in srt_content or "-->" not in srt_content:
+                raise AssertionError(f"Некорректный SRT с разделением говорящих:\n{srt_content}")
+            words_json = json.loads(stt_out.json_path.read_text(encoding="utf-8"))
+            if len(words_json.get("words", [])) != 6:
+                raise AssertionError("JSON пословных таймкодов не содержит всех слов.")
+
+            results.append(
+                CheckItem(
+                    feature="Speech-to-Text: слова, спикеры и SRT (Этап 3)",
+                    status="работает",
+                    reason=(
+                        f"Распознано слов с таймкодами: {len(stt_out.transcript.words)}, "
+                        f"спикеров: {len(stt_out.transcript.speakers)}, SRT и JSON сохранены"
+                    ),
+                )
+            )
+        except Exception as exc:
+            results.append(CheckItem("Speech-to-Text: слова, спикеры и SRT (Этап 3)", "ошибка", str(exc)))
+
+        # 10. Сборка мобильного интерфейса Gradio
         try:
             from voice_studio.ui.app import build_gradio_app
 
@@ -457,7 +707,7 @@ def run_studio_verification(
                 CheckItem(
                     feature="Мобильный интерфейс Gradio (360–430 px)",
                     status="работает",
-                    reason="Интерфейс этапов 1–2 собран без ошибок (плееры у всех 4 дублей, диалоги, эмоции)",
+                    reason="Интерфейс этапов 1–3 собран без ошибок (Озвучка, Диалог, Голоса, Изменить голос, Изоляция, SRT)",
                 )
             )
         except ImportError:
@@ -471,12 +721,12 @@ def run_studio_verification(
         except Exception as exc:
             results.append(CheckItem("Мобильный интерфейс Gradio (360–430 px)", "ошибка", str(exc)))
 
-    # 9. Проверка реального GPU-синтеза и режима «Максимум» (только на CUDA GPU в Colab)
+    # 11. Проверка реального GPU-прогона (только на CUDA GPU в Colab)
     gpu = probe_gpu()
     if not gpu.available:
         results.append(
             CheckItem(
-                feature="Реальный GPU-прогон (TTS + faster-whisper + ECAPA)",
+                feature="Реальный GPU-прогон (TTS + VC + Isolator + Whisper)",
                 status="пропущено (нет GPU)",
                 reason="В текущей среде нет GPU CUDA — звук не объявляется проверенным без T4 в Colab",
             )
@@ -484,7 +734,7 @@ def run_studio_verification(
     elif not run_gpu_models:
         results.append(
             CheckItem(
-                feature="Реальный GPU-прогон (TTS + faster-whisper + ECAPA)",
+                feature="Реальный GPU-прогон (TTS + VC + Isolator + Whisper)",
                 status="ожидает загрузки весов",
                 reason=(
                     f"Обнаружен {gpu.device_name} ({gpu.total_vram_gb:.1f} ГБ). "
@@ -494,23 +744,28 @@ def run_studio_verification(
         )
     else:
         live_svc = StudioTTSService(config=live_cfg)
+        live_tools = AudioToolsService(live_svc)
         try:
             out_max = live_svc.synthesize_text(
-                "Проверка режима Максимум на четырёх дублях.",
+                "Проверка режима Максимум и распознавания с таймкодами.",
                 voice_id="builtin_ryan",
                 engine="qwen_custom",
                 language="ru",
                 quality_mode="maximum",
             )
+            stt_live = live_tools.transcribe_and_diarize(out_max.wav_path, language="ru")
             results.append(
                 CheckItem(
-                    feature="GPU-синтез Qwen3-TTS + Whisper + ECAPA (Максимум)",
+                    feature="GPU-прогон Qwen3-TTS + Whisper + ECAPA (Этапы 1–3)",
                     status="работает",
-                    reason=f"Готов мастер {out_max.wav_path.name} ({out_max.stats.lufs} LUFS), проверено дублей: {len(out_max.takes or [])}",
+                    reason=(
+                        f"Мастер {out_max.wav_path.name} ({out_max.stats.lufs} LUFS), "
+                        f"дублей: {len(out_max.takes or [])}, слов в SRT: {len(stt_live.transcript.words)}"
+                    ),
                 )
             )
         except Exception as exc:
-            results.append(CheckItem("GPU-синтез Qwen3-TTS + Whisper + ECAPA (Максимум)", "ошибка", str(exc)))
+            results.append(CheckItem("GPU-прогон Qwen3-TTS + Whisper + ECAPA (Этапы 1–3)", "ошибка", str(exc)))
         finally:
             live_svc.model_manager.unload_active()
 
@@ -523,7 +778,7 @@ run_stage1_verification = run_studio_verification
 
 def format_verification_report(items: list[CheckItem]) -> str:
     lines = [
-        "=== ПРОВЕРКА СТУДИИ «ДУБЛЬ» (ЭТАПЫ 1–2) ===",
+        "=== ПРОВЕРКА СТУДИИ «ДУБЛЬ» (ЭТАПЫ 1–3) ===",
         f"{'Функция':<54} | {'Статус':<24} | Причина / Детали",
         "-" * 118,
     ]
@@ -534,7 +789,7 @@ def format_verification_report(items: list[CheckItem]) -> str:
     if errors:
         lines.append(f"ИТОГ: обнаружено ошибок — {len(errors)}.")
     else:
-        lines.append("ИТОГ: все доступные проверки этапов 1–2 пройдены без ошибок.")
+        lines.append("ИТОГ: все доступные проверки этапов 1–3 пройдены без ошибок.")
     return "\n".join(lines)
 
 

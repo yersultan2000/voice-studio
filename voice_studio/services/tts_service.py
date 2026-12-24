@@ -19,6 +19,11 @@ from voice_studio.adapters.qwen_tts import (
     Qwen3TTSVoiceDesignAdapter,
 )
 from voice_studio.adapters.speaker_sim import SpeakerSimilarityAdapter
+from voice_studio.adapters.voice_changer import ChatterboxVCAdapter, OpenVoiceV2VCAdapter
+from voice_studio.adapters.voice_isolator import (
+    DemucsV4IsolatorAdapter,
+    MelBandRoFormerIsolatorAdapter,
+)
 from voice_studio.adapters.whisper_asr import FasterWhisperAdapter
 from voice_studio.audio.denoise import CloneSampleReport
 from voice_studio.audio.postprocess import (
@@ -106,6 +111,10 @@ class StudioTTSService:
             ChatterboxMultilingualV3Adapter(self.env_manager, self.config.cache_dir),
             FasterWhisperAdapter(self.env_manager, self.config.cache_dir),
             SpeakerSimilarityAdapter(self.env_manager, self.config.cache_dir),
+            ChatterboxVCAdapter(self.env_manager, self.config.cache_dir),
+            OpenVoiceV2VCAdapter(self.env_manager, self.config.cache_dir),
+            MelBandRoFormerIsolatorAdapter(self.env_manager, self.config.cache_dir),
+            DemucsV4IsolatorAdapter(self.env_manager, self.config.cache_dir),
         )
         for adapter in defaults:
             if adapter.adapter_id not in existing:
