@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
-DEFAULT_MIN_FREE_GB = 1.5
+# Минута озвучки весит около 3 МБ, поэтому на бесплатном Диске (15 ГБ) хватает небольшого запаса.
+# Дубляж считает место отдельно по размеру видео, веса моделей — по MODEL_DOWNLOAD_MIN_FREE_GB.
+DEFAULT_MIN_FREE_GB = 0.2
 MODEL_DOWNLOAD_MIN_FREE_GB = 4.0
 DRIVE_MOUNT_POINT = Path("/content/drive")
 
@@ -107,8 +109,8 @@ class StudioConfig:
         if is_low:
             warning = (
                 f"Мало свободного места в {check_path}: осталось {free_gb:.2f} ГБ "
-                f"(нужно не менее {threshold:.2f} ГБ). Очистите кэш во вкладке «Инструменты» "
-                "или освободите место на Google Диске."
+                f"(нужно не менее {threshold:.2f} ГБ). Удалите ненужное из папок exports и projects "
+                "или освободите место на Google Диске и очистите его корзину."
             )
         return DiskStatus(
             path=check_path,

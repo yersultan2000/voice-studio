@@ -110,7 +110,9 @@ class DubbingService:
         if not src.exists():
             raise FileNotFoundError(f"Видеофайл не найден: {src}")
 
-        self.config.require_disk_space()
+        # Копия исходника + готовое видео + WAV-дорожки голоса, фона и дубляжа
+        needed_gb = (2 * src.stat().st_size + probe_media_info(src).duration_sec * 1_200_000) / 1024**3
+        self.config.require_disk_space(required_gb=self.config.min_free_gb + needed_gb)
         project_id = self.store.new_project_id()
         proj_dir = self.store.project_dir(project_id)
 

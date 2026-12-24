@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
@@ -393,11 +393,21 @@ class _AcceptanceLog:
         self.speech_wav = ""
         try:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
-            if state["code"] == self.fingerprint and Path(state["speech_wav"]).is_file():
+            speech_wav = str(state["speech_wav"])
+            if state["code"] == self.fingerprint and (not speech_wav or Path(speech_wav).is_file()):
                 self.passed = dict(state["passed"])
-                self.speech_wav = str(state["speech_wav"])
+                self.speech_wav = speech_wav
         except (OSError, ValueError, KeyError, TypeError):
             pass
+
+    def keep_speech(self, wav_path: Path) -> None:
+        """Копия нужна после обрыва связи: временная папка Colab к тому моменту может исчезнуть."""
+        kept = self.report_path.with_name("acceptance_sample.wav")
+        try:
+            shutil.copyfile(wav_path, kept)
+            self.speech_wav = str(kept)
+        except OSError as exc:
+            print(f"Не удалось сохранить образец: {exc}", flush=True)
 
     def save(self, items: list[CheckItem], current: str = "") -> None:
         lines = [f"Версия кода: {self.fingerprint}"]
@@ -416,7 +426,10 @@ def _run_gpu_acceptance(cfg: StudioConfig) -> list[CheckItem]:
     Финальная приёмка на T4: каждый раздел запускается с настоящими весами независимо от остальных,
     поэтому сбой одной модели не скрывает состояние других.
     """
-    svc = StudioTTSService(config=cfg)
+    # Тестовые записи пишем во временную папку, чтобы не занимать место и историю на Диске пользователя
+    work_cfg = replace(cfg, root_dir=cfg.cache_dir / "acceptance", drive_mounted=False)
+    work_cfg.ensure_directories()
+    svc = StudioTTSService(config=work_cfg)
     tools = AudioToolsService(svc)
     sounds = SoundService(svc)
     speech: dict[str, Path] = {}
@@ -440,6 +453,7 @@ def _run_gpu_acceptance(cfg: StudioConfig) -> list[CheckItem]:
             quality_mode="maximum",
         )
         speech["wav"] = Path(out.wav_path)
+        log.keep_speech(speech["wav"])
         return f"{out.stats.duration_sec} сек, {out.stats.lufs} LUFS, дублей: {len(out.takes or [])}"
 
     def tts_chatterbox() -> str:
@@ -513,7 +527,6 @@ def _run_gpu_acceptance(cfg: StudioConfig) -> list[CheckItem]:
             try:
                 item = CheckItem(feature, "работает", f"{run()}, заняло {time.monotonic() - started:.0f} с")
                 log.passed[feature] = item.reason
-                log.speech_wav = str(speech.get("wav", ""))
             except Exception as exc:
                 item = CheckItem(feature, "ошибка", str(exc))
             items.append(item)

@@ -159,6 +159,8 @@ def test_gpu_acceptance_runs_every_section_and_isolates_failures(svc, monkeypatc
     assert "GPU: ACE-Step 1.5 turbo | ошибка | CUDA out of memory" in report
     assert report.rstrip().endswith("Проверка завершена.")
 
+    assert (svc.config.root_dir / "acceptance_sample.wav").is_file()
+
     # После обрыва связи повторный запуск проверяет только то, что не прошло
     svc.model_manager.register(v._ControlledSoundVerifyAdapter("ace_step"))
     ran: list[str] = []
@@ -184,3 +186,17 @@ def test_mounted_drive_is_used_without_asking_again(tmp_path: Path, monkeypatch)
     cfg = c.resolve_studio_config(auto_mount_drive=False)
     assert cfg.drive_mounted
     assert cfg.root_dir == tmp_path / "drive" / "MyDrive" / "VoiceStudio_Dubl"
+
+
+def test_almost_full_free_drive_still_allows_voiceover(tmp_path: Path, monkeypatch) -> None:
+    """На настоящем Диске оставалось 0,99 ГБ, и порог 1,5 ГБ запрещал озвучку в 3 МБ."""
+    from collections import namedtuple
+
+    from voice_studio import config as c
+
+    cfg = resolve_studio_config(custom_root=tmp_path / "home")
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(c.shutil, "disk_usage", lambda _: usage(15 * 1024**3, 14 * 1024**3, int(0.99 * 1024**3)))
+    cfg.require_disk_space()
+    with pytest.raises(OSError, match="Мало свободного места"):
+        cfg.require_disk_space(required_gb=2.0)
