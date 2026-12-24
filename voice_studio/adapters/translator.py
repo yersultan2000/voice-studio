@@ -154,7 +154,7 @@ class Qwen3TranslatorWorkerBackend:
 
         has_cuda = torch.cuda.is_available()
         self._device = "cuda" if has_cuda else "cpu"
-        dtype = torch.float16 if has_cuda else torch.float32
+        dtype = torch.float16 if has_cuda else torch.bfloat16  # на CPU float32 занял бы 16 ГБ
 
         self._tokenizer = AutoTokenizer.from_pretrained(self.model_id)
         load_kwargs: dict[str, Any] = {
