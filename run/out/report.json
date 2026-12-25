@@ -1,0 +1,142 @@
+{
+ "radostno": {
+  "engine": "qwen_base",
+  "voice": "Илья — блогер",
+  "takes": [
+   {
+    "take_index": 1,
+    "wav_path": "/home/runner/.voice_studio_dubl/checkpoints/job_b388014369dc13d7/chunk_0000_take_1.wav",
+    "duration_sec": 1.44,
+    "lufs": -14.47,
+    "seed": 529,
+    "transcript": "Арлан, как дела?",
+    "missing_words": 0,
+    "extra_words": 0,
+    "substituted_words": 0,
+    "wer": 0.0,
+    "passed_word_check": true,
+    "voice_similarity": 0.46,
+    "is_selected": false,
+    "selection_reason": "Резервный чистый дубль (сходство 0.46)"
+   },
+   {
+    "take_index": 2,
+    "wav_path": "/home/runner/.voice_studio_dubl/checkpoints/job_b388014369dc13d7/chunk_0000_take_2.wav",
+    "duration_sec": 1.39,
+    "lufs": -14.1,
+    "seed": 558,
+    "transcript": "Арлан, как дела?",
+    "missing_words": 0,
+    "extra_words": 0,
+    "substituted_words": 0,
+    "wer": 0.0,
+    "passed_word_check": true,
+    "voice_similarity": 0.4581,
+    "is_selected": false,
+    "selection_reason": "Резервный чистый дубль (сходство 0.46)"
+   },
+   {
+    "take_index": 3,
+    "wav_path": "/home/runner/.voice_studio_dubl/checkpoints/job_b388014369dc13d7/chunk_0000_take_3.wav",
+    "duration_sec": 1.24,
+    "lufs": -14.19,
+    "seed": 587,
+    "transcript": "Орлан, как дела?",
+    "missing_words": 0,
+    "extra_words": 0,
+    "substituted_words": 1,
+    "wer": 0.3333,
+    "passed_word_check": false,
+    "voice_similarity": 0.4492,
+    "is_selected": false,
+    "selection_reason": "Отброшен Whisper: пропущено слов — 0, лишних — 0, замен — 1"
+   },
+   {
+    "take_index": 4,
+    "wav_path": "/home/runner/.voice_studio_dubl/checkpoints/job_b388014369dc13d7/chunk_0000_take_4.wav",
+    "duration_sec": 1.135,
+    "lufs": -14.19,
+    "seed": 616,
+    "transcript": "Арлан, как дела?",
+    "missing_words": 0,
+    "extra_words": 0,
+    "substituted_words": 0,
+    "wer": 0.0,
+    "passed_word_check": true,
+    "voice_similarity": 0.5262,
+    "is_selected": true,
+    "selection_reason": "Выбран автоматически: без пропусков и лишних слов, лучшее сходство с образцом (0.53)"
+   }
+  ]
+ },
+ "spokojno": {
+  "engine": "qwen_base",
+  "voice": "Илья — блогер",
+  "takes": [
+   {
+    "take_index": 1,
+    "wav_path": "/home/runner/.voice_studio_dubl/checkpoints/job_23c8fcedc0e4b853/chunk_0000_take_1.wav",
+    "duration_sec": 1.585,
+    "lufs": -14.43,
+    "seed": 529,
+    "transcript": "Орлан, как дела?",
+    "missing_words": 0,
+    "extra_words": 0,
+    "substituted_words": 1,
+    "wer": 0.3333,
+    "passed_word_check": false,
+    "voice_similarity": 0.6769,
+    "is_selected": false,
+    "selection_reason": "Отброшен Whisper: пропущено слов — 0, лишних — 0, замен — 1"
+   },
+   {
+    "take_index": 2,
+    "wav_path": "/home/runner/.voice_studio_dubl/checkpoints/job_23c8fcedc0e4b853/chunk_0000_take_2.wav",
+    "duration_sec": 1.585,
+    "lufs": -14.3,
+    "seed": 558,
+    "transcript": "Орлан, как дела?",
+    "missing_words": 0,
+    "extra_words": 0,
+    "substituted_words": 1,
+    "wer": 0.3333,
+    "passed_word_check": false,
+    "voice_similarity": 0.6613,
+    "is_selected": false,
+    "selection_reason": "Отброшен Whisper: пропущено слов — 0, лишних — 0, замен — 1"
+   },
+   {
+    "take_index": 3,
+    "wav_path": "/home/runner/.voice_studio_dubl/checkpoints/job_23c8fcedc0e4b853/chunk_0000_take_3.wav",
+    "duration_sec": 1.755,
+    "lufs": -14.08,
+    "seed": 587,
+    "transcript": "Арлан, как дела?",
+    "missing_words": 0,
+    "extra_words": 0,
+    "substituted_words": 0,
+    "wer": 0.0,
+    "passed_word_check": true,
+    "voice_similarity": 0.7049,
+    "is_selected": true,
+    "selection_reason": "Выбран автоматически: без пропусков и лишних слов, лучшее сходство с образцом (0.70)"
+   },
+   {
+    "take_index": 4,
+    "wav_path": "/home/runner/.voice_studio_dubl/checkpoints/job_23c8fcedc0e4b853/chunk_0000_take_4.wav",
+    "duration_sec": 1.525,
+    "lufs": -14.4,
+    "seed": 616,
+    "transcript": "Орлан, как дела?",
+    "missing_words": 0,
+    "extra_words": 0,
+    "substituted_words": 1,
+    "wer": 0.3333,
+    "passed_word_check": false,
+    "voice_similarity": 0.5987,
+    "is_selected": false,
+    "selection_reason": "Отброшен Whisper: пропущено слов — 0, лишних — 0, замен — 1"
+   }
+  ]
+ }
+}
